@@ -1,0 +1,14 @@
+# 统一换行符，避免不同机器 checkout 后出现整文件 diff
+* text=auto eol=lf
+
+# PowerShell 脚本保持 CRLF：Windows 上的既有习惯，且当前构建脚本即为 CRLF
+*.ps1 text eol=crlf
+
+# 二进制：不做任何文本转换
+*.xlsx binary
+*.xlsm binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.exe binary

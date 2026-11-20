@@ -1,0 +1,1776 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import asdict
+from pathlib import Path
+import json
+import logging
+from datetime import datetime
+import hashlib
+import queue
+import shutil
+import threading
+import tkinter as tk
+from tkinter import filedialog, font as tkfont, ttk
+
+from openpyxl import load_workbook
+from PIL import Image, ImageDraw, ImageTk
+
+from .domain import (DEFAULT_FILENAME_PATTERN, FILENAME_FIELDS, Record, Value, build_export_name,
+                     direction_and_issues, money, record_dict, record_from_dict, save_json, unique_file)
+from .batch_manifest import build_batch_manifest
+from .editors import PageEditor, WorkbookEditor
+from .excel_input import inspect_excel, read_excel
+from .recognition import Page, Recognizer, page_record
+from .runtime import (enforce_offline, load_settings, ocr_available, portable_templates_root,
+                      save_settings, user_root)
+from .theme import (ACCENT, ACCENT_TEXT, BODY_FONT, BORDER, DANGER_TEXT, DIVIDER, FONT_FAMILY,
+                    FOOTER_BG, HEADER_BG, MUTED, PANEL_BG, RADIUS_CARD, RADIUS_CONTROL, SUCCESS_BG,
+                    SUCCESS_TEXT, TEXT, TEXT_STRONG, TITLE_FONT, WARNING_BG, WARNING_TEXT, WEAK,
+                    WINDOW_BG, apply_dark_titlebar, apply_theme, apply_window_theme)
+from .ui_kit import CARD_DIVIDER, Button, Chip, Combobox, Entry, Panel, TabBar, rounded_photo
+from .template_import import import_template, reject_unsupported_shapes
+from .ui_dialogs import (DIALOG_BG, ask_integer, ask_text, ask_yes_no, show_error, show_info,
+                        show_warning)
+from .workbooks import create_receipt_template, export_extracted, export_pages, export_record, load_template, validate_record
+from .version import app_version, build_label
+
+
+FLOW_STEPS = ("导入数据", "字段对应", "核对记录", "批量导出")
+
+
+def format_amount(text) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    try:
+        return f"{money(raw):,.2f}"
+    except (ValueError, ArithmeticError):
+        return raw
+
+
+def record_preview(record, direction="", amount="", issues=()):
+    def first(*keys):
+        return next((record.text(key).strip() for key in keys if record.text(key).strip()), "")
+
+    date = first("交易时间", "时间戳", "交易日期", "日期")
+    counterparty = first("对方单位", "对方户名", "对方名称", "付款单位", "收款单位")
+    summary = first("摘要", "用途", "备注", "交易说明")
+    if not direction:
+        incoming, outgoing = first("转入金额"), first("转出金额")
+        try:
+            incoming_value = money(incoming)
+            outgoing_value = money(outgoing)
+            if incoming_value is not None and incoming_value > 0 and not outgoing_value:
+                direction, amount = "汇入", incoming
+            elif outgoing_value is not None and outgoing_value > 0 and not incoming_value:
+                direction, amount = "汇出", outgoing
+        except ValueError:
+            pass
+    if not amount:
+        amount = first("金额", "转入金额", "转出金额")
+    return date or "—", counterparty or "—", direction or "待确认", format_amount(amount) or "—", summary or "—"
+
+
+def record_status(record, issues, mappings_ready):
+    if record.skipped:
+        return "已跳过", ""
+    if record.output:
+        return "已导出", "success"
+    if record.error:
+        return "导出失败", "problem"
+    if not mappings_ready:
+        return "待字段对应", "problem"
+    return (f"待核对 · {len(issues)} 项", "problem") if issues else ("可导出", "success")
+
+
+def review_issue_summary(record, config, common):
+    if not config:
+        return "当前记录无法匹配目标模板。"
+    if not config.get("mappings_confirmed"):
+        return "模板字段对应尚未完成：请先回主界面点击“字段对应”，核对候选来源后点击“确认对应并保存”。逐条核对不能代替这一步。"
+    _, _, issues = validate_record(record, config, common)
+    if not issues:
+        return "当前记录已满足导出条件。"
+    return f"仍有 {len(issues)} 项待处理：" + "；".join(issues)
+
+
+def suggest_field_mappings(fields, sources, common_fields):
+    aliases = {
+        "对方户名": "对方单位",
+        "对方开户行": "对方行名",
+        "时间戳": "交易时间",
+    }
+    suggestions = {}
+    for field in fields:
+        source = field if field in sources else aliases.get(field, field)
+        if field.startswith("本方"):
+            suggestions[field] = "公共:" + field if field in common_fields else ""
+        elif source in sources:
+            suggestions[field] = source
+    return {field: source for field, source in suggestions.items() if source}
+
+
+REQUIRED_RECEIPT_MAPPINGS = (
+    "对方户名", "对方账号", "对方开户行", "本方户名", "本方账号", "本方开户行",
+    "转入金额", "转出金额", "时间戳",
+)
+
+# 只有这三项缺失才值得拦住整批导出；开户行号等附加公共字段缺了就让单元格留空，
+# 否则一份模板新增一个可选字段就会把整个批次卡死。
+CORE_COMMON_FIELDS = ("本方户名", "本方账号", "本方开户行")
+
+
+def missing_batch_common(mappings_list, common):
+    """批量导出前检查本方核心信息；非核心公共字段不阻断。"""
+    missing = set()
+    for mappings in mappings_list:
+        for source in (mappings or {}).values():
+            if not isinstance(source, str) or not source.startswith("公共:"):
+                continue
+            key = source[3:]
+            if key in CORE_COMMON_FIELDS and not str(common.get(key, "")).strip():
+                missing.add(key)
+    return sorted(missing)
+
+
+def missing_receipt_mappings(mappings):
+    return [field for field in REQUIRED_RECEIPT_MAPPINGS if not mappings.get(field, "").strip()]
+
+
+def missing_required_mappings(required, mappings):
+    return sorted(field for field in required if not mappings.get(field, "").strip())
+
+
+def missing_template_mappings(config, required, mappings):
+    if config.get("kind") == "receipt":
+        return missing_receipt_mappings(mappings)
+    return missing_required_mappings(required, mappings)
+
+
+def persist_bundled_template(source_path, user_template_root):
+    source_path = Path(source_path)
+    user_template_root = Path(user_template_root)
+    source_config = json.loads(source_path.read_text(encoding="utf-8"))
+    target_directory = user_template_root / "bundled" / source_path.stem
+    target_directory.mkdir(parents=True, exist_ok=True)
+    target_config = target_directory / source_path.name
+    target_workbook = target_directory / source_config["workbook"]
+    if not target_config.exists():
+        shutil.copy2(source_path, target_config)
+    if not target_workbook.exists():
+        shutil.copy2(source_path.parent / source_config["workbook"], target_workbook)
+    return target_config
+
+
+def manifest_amount(record, config, common):
+    if not config:
+        return ""
+    try:
+        _, values, _ = validate_record(record, config, common)
+        return values.get("金额", "") or values.get("转入金额", "") or values.get("转出金额", "")
+    except Exception:
+        return ""
+
+
+def manifest_record_snapshot(index, record, template, common):
+    config, path = template if template else ({}, "")
+    return {
+        "index": index,
+        "record": deepcopy(record),
+        "template": config.get("name", ""),
+        "template_path": str(path) if path else "",
+        "amount": manifest_amount(record, config, common),
+        "output": record.output,
+        "pdf_output": record.pdf_output,
+        "pdf_error": record.pdf_error,
+        "skipped": record.skipped,
+    }
+
+
+def related_receipt_template_indices(templates, selected_index):
+    """Return the selected receipt template and its unique opposite-direction pair."""
+    if not 0 <= selected_index < len(templates):
+        return (selected_index,)
+    selected = templates[selected_index][0]
+    if selected.get("kind") != "receipt":
+        return (selected_index,)
+    direction = selected.get("direction")
+    opposite = {"汇入": "汇出", "汇出": "汇入"}.get(direction)
+    if not opposite:
+        return (selected_index,)
+    selected_fields = set(selected.get("fields", {}))
+    selected_required = set(selected.get("required", []))
+    matches = [i for i, (config, _) in enumerate(templates)
+               if i != selected_index and config.get("kind") == "receipt"
+               and config.get("direction") == opposite
+               and set(config.get("fields", {})) == selected_fields
+               and set(config.get("required", [])) == selected_required]
+    return (selected_index, matches[0]) if len(matches) == 1 else (selected_index,)
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        apply_dark_titlebar(self)
+        self.title(f"资料转 Excel · 离线工作台 {app_version()} {build_label()}")
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        window_width = min(1280, max(600, screen_width - 32))
+        window_height = min(860, max(500, screen_height - 64))
+        self.geometry(f"{window_width}x{window_height}+{max(0, (screen_width - window_width) // 2)}+{max(0, (screen_height - window_height) // 2)}")
+        self.minsize(min(1050, window_width), min(700, window_height))
+        self.pages: list[Page] = []
+        self.records: list[Record] = []
+        self.imported = set()
+        self.template_paths: list[Path] = []
+        self.templates = []
+        self.common = {name: "" for name in ("本方户名", "本方账号", "本方开户行", "本方开户行号")}
+        self.recognizer = Recognizer()
+        self.ocr = ocr_available()
+        self.events = queue.Queue()
+        self.busy = False
+        self.cancel_event = threading.Event()
+        self.session_path = None
+        self.dialogs: dict[str, tk.Toplevel] = {}
+        self.filename_pattern = load_settings().get("filename_pattern") or DEFAULT_FILENAME_PATTERN
+        self._build()
+        self.load_bundled_templates()
+        self.after(100, self._poll)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+    def claim_dialog(self, key: str, title: str) -> bool:
+        """同一个窗口只允许开一个；已打开则前置并返回 False。"""
+        window = self.dialogs.get(key)
+        if window is not None and window.winfo_exists():
+            window.deiconify()
+            window.lift()
+            try:
+                window.focus_force()
+            except tk.TclError:
+                pass
+            self.status.set(f"“{title}”已经打开，已切换到该窗口。")
+            return False
+        return True
+
+    def track_dialog(self, key: str, window):
+        self.dialogs[key] = window
+
+        def forget(event=None):
+            if event is None or event.widget is window:
+                if self.dialogs.get(key) is window:
+                    self.dialogs.pop(key, None)
+
+        window.bind("<Destroy>", forget, add="+")
+
+    def _build(self):
+        apply_theme(self)
+        header = tk.Frame(self, bg=HEADER_BG)
+        header.pack(fill="x")
+        header_inner = tk.Frame(header, bg=HEADER_BG)
+        header_inner.pack(fill="x", padx=16, pady=(13, 11))
+        tk.Label(header_inner, text="资料转 Excel", bg=HEADER_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 13, "bold")).pack(side="left")
+        tk.Label(header_inner, text="本地识别 · 原图核对 · 另存输出", bg=HEADER_BG, fg=WEAK,
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 0))
+        Button(header_inner, text="保存工作进度", command=self.save_session, kind="quiet", bg=HEADER_BG,
+               height=28).pack(side="right")
+        Button(header_inner, text="打开工作进度", command=self.open_session, kind="quiet", bg=HEADER_BG,
+               height=28).pack(side="right", padx=(0, 4))
+        self.tabs = TabBar(self)
+        self.tabs.pack(fill="both", expand=True, padx=16, pady=(4, 0))
+        self.convert_tab = ttk.Frame(self.tabs.body, padding=(0, 14, 0, 10))
+        self.fill_tab = ttk.Frame(self.tabs.body, padding=(0, 14, 0, 10))
+        self.tabs.add(self.fill_tab, text="填写回单模板")
+        self.tabs.add(self.convert_tab, text="图片 / PDF 提取")
+        self.flow = tk.Canvas(self.fill_tab, height=30, bg=WINDOW_BG, highlightthickness=0)
+        self.flow.pack(fill="x", pady=(0, 16))
+        self.flow.bind("<Configure>", lambda event: self.draw_flow())
+        bar = ttk.Frame(self.convert_tab)
+        bar.pack(fill="x")
+        import_label = "导入 PDF（本版无图片识别）" if not self.ocr else "导入图片 / PDF"
+        for label, command in ((import_label, self.import_documents), ("文字与原图校正", self.edit_page),
+                               ("拆分选中页面", self.split_page),
+                               ("导出提取结果", self.export_direct)):
+            Button(bar, text=label, command=command, kind="secondary", bg=WINDOW_BG).pack(side="left", padx=(0, 6))
+        tk.Label(self.convert_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9), justify="left", anchor="w",
+                 wraplength=1000,
+                 text=("图片和 PDF 仅提取文字/数据与来源位置，核对后导出可编辑 Excel；不重建原单据版式。双击文字修改，必要时按 y 坐标拆分页内单据。重复导入会跳过已成功来源。"
+                       if self.ocr else
+                       "本版为精简版：只提取带文字层的 PDF，图片与扫描件请改用完整版。提取的文字可核对后导出可编辑 Excel，不重建原单据版式。")).pack(fill="x", pady=(6, 8))
+        pages_card = Panel(self.convert_tab, bg=PANEL_BG, radius=10, outer_bg=WINDOW_BG)
+        pages_card.pack(fill="both", expand=True, pady=(0, 8))
+        self.page_tree = ttk.Treeview(pages_card.body, columns=("file", "page", "texts", "issues"), show="headings", selectmode="extended")
+        for key, label, width in (("file", "原始资料", 430), ("page", "页", 65), ("texts", "提取文字", 95), ("issues", "核对提示", 400)):
+            self.page_tree.heading(key, text=label)
+            self.page_tree.column(key, width=width)
+        self.page_tree.pack(fill="both", expand=True, padx=1, pady=1)
+        self.page_tree.bind("<Double-1>", lambda event: self.edit_page())
+        Button(self.convert_tab, text="将选中页加入导出记录", command=self.pages_to_records,
+               kind="secondary", bg=WINDOW_BG).pack(anchor="w", pady=8)
+        self.primary_bar = ttk.Frame(self.fill_tab)
+        self.primary_bar.pack(fill="x", pady=(0, 16))
+        primary_group = ttk.Frame(self.primary_bar)
+        primary_group.pack(side="left")
+        Button(primary_group, text="导入客户 Excel", command=self.import_excel, kind="primary", bg=WINDOW_BG).pack(side="left")
+        tk.Frame(self.primary_bar, bg=DIVIDER, width=1, height=18).pack(side="left", padx=14)
+        secondary_group = ttk.Frame(self.primary_bar)
+        secondary_group.pack(side="left")
+        Button(secondary_group, text="字段对应", command=self.mapping, kind="quiet", bg=WINDOW_BG).pack(side="left")
+        Button(secondary_group, text="本方信息", command=self.edit_common, kind="quiet", bg=WINDOW_BG).pack(side="left", padx=(2, 0))
+        Button(secondary_group, text="导出选中", command=self.export_selected, kind="quiet", bg=WINDOW_BG).pack(side="left", padx=(2, 0))
+        Button(secondary_group, text="导出 PDF", command=self.export_pdf_selected, kind="quiet", bg=WINDOW_BG).pack(side="left", padx=(2, 0))
+        self.template_settings = ttk.Frame(self.fill_tab)
+        settings_row = ttk.Frame(self.template_settings)
+        settings_row.pack(fill="x", pady=(0, 10))
+        for label, command in (("导入 XLSX 模板", self.import_xlsx_template), ("加载模板配置", self.add_template),
+                               ("新建汇入/汇出模板", self.default_templates), ("编辑当前模板布局", self.edit_template),
+                               ("删除当前模板…", self.delete_template), ("导出文件名…", self.edit_filename)):
+            Button(settings_row, text=label, command=command, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=(0, 6))
+        self.template_settings.pack_forget()
+        Button(self.primary_bar, text="模板设置…", command=self.toggle_template_settings, kind="quiet", bg=WINDOW_BG).pack(side="right")
+        row = ttk.Frame(self.fill_tab)
+        row.pack(fill="x", pady=(0, 14))
+        ttk.Label(row, text="输出模板", foreground=MUTED).pack(side="left", padx=(0, 10))
+        self.template_choice = Combobox(row, state="readonly", width=26, bg=WINDOW_BG)
+        self.template_choice.pack(side="left")
+        self.template_choice.bind("<<ComboboxSelected>>", lambda event: self.refresh_records())
+        self.template_hint = tk.StringVar(value="")
+        ttk.Label(row, textvariable=self.template_hint, foreground=WEAK).pack(side="left", padx=12)
+        self.records_card = Panel(self.fill_tab, bg=PANEL_BG, radius=RADIUS_CARD, outer_bg=WINDOW_BG)
+        self.records_card.pack(fill="both", expand=True, pady=(0, 14))
+        card = self.records_card.body
+        card_header = tk.Frame(card, bg=PANEL_BG)
+        card_header.pack(fill="x", padx=16, pady=(12, 10))
+        tk.Label(card_header, text="明细记录", bg=PANEL_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 11, "bold")).pack(side="left", padx=(0, 12))
+        self.count_vars = {
+            "total": tk.StringVar(value="总 0"),
+            "ready": tk.StringVar(value="可导出 0"),
+            "review": tk.StringVar(value="待核对 0"),
+            "exported": tk.StringVar(value="已导出 0"),
+        }
+        for key, fill, foreground in (
+            ("total", "#1D2127", MUTED), ("ready", SUCCESS_BG, SUCCESS_TEXT),
+            ("review", WARNING_BG, WARNING_TEXT), ("exported", "#1B1F25", MUTED),
+        ):
+            Chip(card_header, self.count_vars[key], bg=PANEL_BG, fg=foreground, fill=fill).pack(side="left", padx=(0, 6))
+        tk.Frame(card, bg=CARD_DIVIDER, height=1).pack(fill="x")
+        record_frame = tk.Frame(card, bg=PANEL_BG)
+        record_frame.pack(fill="both", expand=True)
+        self.record_tree = ttk.Treeview(record_frame, columns=("date", "counterparty", "direction", "amount", "summary", "status"), show="tree headings", selectmode="extended")
+        self.record_tree.heading("#0", text="序号")
+        self.record_tree.column("#0", width=58, minwidth=52, stretch=False, anchor="center")
+        for key, label, width, minimum, stretch in (
+            ("date", "交易日期", 156, 105, False),
+            ("counterparty", "对方单位 / 户名", 200, 130, True), ("direction", "方向", 72, 60, False),
+            ("amount", "金额", 110, 85, False), ("summary", "摘要 / 用途", 250, 140, True),
+            ("status", "处理状态", 118, 104, False),
+        ):
+            self.record_tree.heading(key, text=label)
+            self.record_tree.column(key, width=width, minwidth=minimum, stretch=stretch)
+        scroll = ttk.Scrollbar(record_frame, orient="vertical", command=self.record_tree.yview)
+        self.record_tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y", padx=(0, 2))
+        self.record_tree.pack(fill="both", expand=True)
+        self.record_tree.tag_configure("problem", foreground=WARNING_TEXT)
+        self.record_tree.tag_configure("success", foreground=SUCCESS_TEXT)
+        self.record_tree.tag_configure("band", background="#101216")
+        self.dot_images = {"汇入": self._dot_image(ACCENT), "汇出": self._dot_image(WARNING_TEXT), "": self._dot_image("#3A4049")}
+        self.record_tree.bind("<Double-1>", lambda event: self.edit_record())
+        self.empty_state = tk.Frame(record_frame, bg=PANEL_BG)
+        tk.Label(self.empty_state, text="还没有导入明细", bg=PANEL_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 13, "bold")).pack(pady=(0, 6))
+        tk.Label(self.empty_state, text="选择整理好的客户 Excel，预览范围后开始核对。",
+                 bg=PANEL_BG, fg=MUTED, font=BODY_FONT).pack(pady=(0, 14))
+        Button(self.empty_state, text="导入客户 Excel", command=self.import_excel, kind="primary", bg=PANEL_BG).pack()
+        self.empty_state.place(relx=0.5, rely=0.48, anchor="center")
+        bottom = tk.Frame(card, bg=PANEL_BG)
+        bottom.pack(fill="x", padx=16, pady=(10, 12))
+        self.records_summary = tk.StringVar(value="双击记录可查看来源单元格和完整核对提示。")
+        tk.Label(bottom, textvariable=self.records_summary, bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).pack(side="left")
+        Button(bottom, text="批量核对并导出 Excel", command=self.export_batch, kind="primary", bg=PANEL_BG).pack(side="right", padx=(8, 0))
+        Button(bottom, text="更多记录操作…", command=self.toggle_record_actions, kind="quiet", bg=PANEL_BG).pack(side="right")
+        self.record_actions = ttk.Frame(self.fill_tab)
+        action_row = ttk.Frame(self.record_actions)
+        action_row.pack(fill="x", pady=(0, 2))
+        for label, command in (("查看 / 修改记录", self.edit_record), ("批量确认汇入", lambda: self.confirm_direction("汇入")),
+                               ("批量确认汇出", lambda: self.confirm_direction("汇出")), ("跳过 / 恢复", self.skip_records),
+                               ("合并选中记录", self.merge_records),
+                               ("重试失败项", lambda: self.export_batch(True)),
+                               ("重试 PDF 失败项", lambda: self.export_pdf_batch(True))):
+            Button(action_row, text=label, command=command, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=(0, 6))
+        self.record_actions.pack_forget()
+        footer = tk.Frame(self, bg=FOOTER_BG)
+        footer.pack(fill="x")
+        tk.Frame(footer, bg=CARD_DIVIDER, height=1).pack(fill="x")
+        footer_inner = tk.Frame(footer, bg=FOOTER_BG)
+        footer_inner.pack(fill="x", padx=16, pady=(7, 8))
+        self.status = tk.StringVar(value="就绪 · 先导入客户 Excel，或从右上角打开已有进度")
+        self.status_dot = tk.Canvas(footer_inner, width=8, height=8, bg=FOOTER_BG, highlightthickness=0)
+        self._status_dot_id = self.status_dot.create_oval(1, 1, 7, 7, fill=WEAK, outline=WEAK)
+        self.status_dot.pack(side="left", padx=(0, 8))
+        tk.Label(footer_inner, textvariable=self.status, bg=FOOTER_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).pack(side="left")
+        self.progress = ttk.Progressbar(footer_inner, mode="indeterminate", length=120)
+        self.cancel_button = Button(footer_inner, text="取消任务", command=self.cancel_job,
+                                    kind="quiet", bg=FOOTER_BG, height=24)
+
+    def _dot_image(self, color):
+        image = Image.new("RGBA", (18, 18), (0, 0, 0, 0))
+        ImageDraw.Draw(image).ellipse((5, 5, 13, 13), fill=color)
+        return ImageTk.PhotoImage(image)
+
+    def flow_stage(self):
+        if not self.records:
+            return 1
+        confirmed = any(cfg.get("mappings_confirmed") for cfg, _ in self.templates if cfg.get("kind") == "receipt")
+        if not confirmed:
+            return 2
+        active = [record for record in self.records if not record.skipped]
+        if active and all(record.output for record in active):
+            return 4
+        return 3
+
+    def draw_flow(self):
+        canvas = getattr(self, "flow", None)
+        if canvas is None:
+            return
+        width = canvas.winfo_width()
+        if width <= 1:
+            return
+        stage = self.flow_stage()
+        canvas.delete("all")
+        self._flow_photos = []
+        plain = tkfont.Font(family=FONT_FAMILY, size=10)
+        bold = tkfont.Font(family=FONT_FAMILY, size=10, weight="bold")
+        height = 26
+        x = 0
+        for index, label in enumerate(FLOW_STEPS, 1):
+            if index < stage:
+                text, fg, fill, font = f"✓  {label}", ACCENT, "#12211F", plain
+            elif index == stage:
+                text, fg, fill, font = f"{index}  {label}", TEXT_STRONG, "#243230", bold
+            else:
+                text, fg, fill, font = f"{index}  {label}", WEAK, None, plain
+            chip_width = font.measure(text) + 26
+            if fill:
+                photo = rounded_photo(chip_width, height, height / 2, fill, None, WINDOW_BG)
+                self._flow_photos.append(photo)
+                canvas.create_image(x, 0, image=photo, anchor="nw")
+            canvas.create_text(x + chip_width / 2, height / 2 + 1, text=text, fill=fg, font=font)
+            x += chip_width
+            if index < len(FLOW_STEPS):
+                canvas.create_text(x + 13, height / 2 + 1, text="›", fill="#363C44",
+                                   font=(FONT_FAMILY, 11))
+                x += 26
+
+    def toggle_template_settings(self):
+        if self.template_settings.winfo_manager():
+            self.template_settings.pack_forget()
+        else:
+            self.template_settings.pack(fill="x", after=self.primary_bar)
+
+    def toggle_record_actions(self):
+        if self.record_actions.winfo_manager():
+            self.record_actions.pack_forget()
+        else:
+            self.record_actions.pack(fill="x")
+
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self.events.get_nowait()
+                if kind == "status":
+                    self.status.set(payload)
+                elif kind == "done":
+                    self._end_job()
+                    callback, result = payload
+                    try:
+                        callback(result)
+                    except Exception as exc:
+                        logging.exception("task callback failed")
+                        show_error("操作失败", f"结果处理出现异常：{exc}", parent=self)
+                elif kind == "error":
+                    self._end_job()
+                    self.status.set("操作失败，请检查提示后重试")
+                    show_error("操作失败", payload, parent=self)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def _end_job(self):
+        self.busy = False
+        self.progress.stop()
+        self.progress.pack_forget()
+        self.status_dot.itemconfigure(self._status_dot_id, fill=WEAK, outline=WEAK)
+        try:
+            self.cancel_button.pack_forget()
+        except Exception:
+            pass
+
+    def run_job(self, work, callback):
+        if self.busy:
+            show_info("处理中", "请等待当前任务结束，完成后可继续修改。", parent=self)
+            return
+        self.busy = True
+        self.cancel_event.clear()
+        self.status_dot.itemconfigure(self._status_dot_id, fill=ACCENT, outline=ACCENT)
+        self.progress.pack(side="right")
+        self.progress.start()
+        try:
+            self.cancel_button.pack(side="right", padx=(0, 8))
+        except Exception:
+            pass
+        def worker():
+            try:
+                result = work(lambda msg: self.events.put(("status", msg)))
+                self.events.put(("done", (callback, result)))
+            except Exception as exc:
+                self.events.put(("error", str(exc)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def cancel_job(self):
+        if not self.busy:
+            return
+        self.cancel_event.set()
+        self.status.set("正在停止当前任务，已处理完的记录会保留…")
+
+    def editable(self):
+        if self.busy:
+            show_info("处理中", "当前任务完成后再修改，避免覆盖核对结果。", parent=self)
+            return False
+        return True
+
+    def import_documents(self):
+        if not self.editable():
+            return
+        kinds = [("PDF", "*.pdf")] if not self.ocr else [
+            ("图片与 PDF", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.pdf")]
+        paths = filedialog.askopenfilenames(parent=self, title="选择资料", filetypes=kinds)
+        paths = [Path(path).resolve() for path in paths if str(Path(path).resolve()) not in self.imported]
+        if not paths:
+            return
+        def work(progress):
+            pages, successes, errors = [], [], []
+            for path in paths:
+                try:
+                    pages.extend(self.recognizer.pages(path, progress))
+                    successes.append(str(path))
+                except Exception as exc:
+                    errors.append(f"{path.name}：{exc}")
+            return pages, successes, errors
+        def complete(result):
+            pages, successes, errors = result
+            self.pages.extend(pages)
+            self.imported.update(successes)
+            self.refresh_pages()
+            self.status.set(f"导入成功 {len(successes)} 个文件、{len(pages)} 页；失败 {len(errors)} 个。")
+            if errors:
+                show_warning("导入失败项（可重新导入）", "\n".join(errors), parent=self)
+        self.run_job(work, complete)
+
+    def refresh_pages(self):
+        self.page_tree.delete(*self.page_tree.get_children())
+        for i, page in enumerate(self.pages):
+            low = sum(t.confidence < .85 and not t.excluded for t in page.texts)
+            self.page_tree.insert("", "end", iid=str(i), values=(Path(page.source).name, page.number, len(page.texts),
+                                    f"{low} 处低置信度，需人工核对" if low else "请核对提取内容和来源位置"))
+
+    def selected_pages(self):
+        return [self.pages[int(index)] for index in self.page_tree.selection()]
+
+    def edit_page(self):
+        if not self.editable() or not self.selected_pages():
+            return
+        page = self.selected_pages()[0]
+        key = f"page:{id(page)}"
+        if not self.claim_dialog(key, "识别校正"):
+            return
+        self.track_dialog(key, PageEditor(self, page, self.refresh_pages))
+
+    def split_page(self):
+        if not self.editable() or not self.selected_pages():
+            return
+        page = self.selected_pages()[0]
+        y = ask_integer("拆分单据", f"水平分界线 y（原图高 {page.height} 像素）：", initialvalue=page.height // 2,
+                        minvalue=1, maxvalue=page.height - 1, parent=self)
+        if y is None:
+            return
+        index = self.pages.index(page)
+        outputs = []
+        for top, bottom in ((0, y), (y, page.height)):
+            part = deepcopy(page)
+            part.height = bottom - top
+            part.texts = [deepcopy(t) for t in page.texts if top <= (t.bbox[1] + t.bbox[3]) / 2 < bottom]
+            for text in part.texts:
+                text.bbox[1] -= top
+                text.bbox[3] -= top
+            for key in ("cells", "graphics"):
+                setattr(part, key, [[b[0], max(b[1], top) - top, b[2], min(b[3], bottom) - top]
+                                   for b in getattr(page, key) if b[1] >= top and b[3] <= bottom])
+            original = page.crop or [0, 0, page.width, page.height]
+            part.crop = [original[0], original[1] + top, original[2], original[1] + bottom]
+            outputs.append(part)
+        self.pages[index:index + 1] = outputs
+        self.refresh_pages()
+
+    def join_pages(self):
+        if not self.editable():
+            return
+        pages = self.selected_pages()
+        if len(pages) < 2:
+            return
+        if any(p.graphics for p in pages):
+            show_info("跨页表格", "含图片区域的页面请先分别导出，避免丢失图片。纯表格页面可合并。", parent=self)
+            return
+        if not ask_yes_no("确认跨页合并", "按列表顺序纵向拼接到一张工作表，保留重复表头供人工校正。继续？", parent=self):
+            return
+        joined = deepcopy(pages[0])
+        offset = pages[0].height
+        for page in pages[1:]:
+            for text in page.texts:
+                text = deepcopy(text)
+                text.bbox[1] += offset
+                text.bbox[3] += offset
+                joined.texts.append(text)
+            joined.cells.extend([[b[0], b[1] + offset, b[2], b[3] + offset] for b in page.cells])
+            offset += page.height
+        joined.height = offset
+        joined.width = max(p.width for p in pages)
+        joined.source = pages[0].source
+        joined.tables = []
+        # Joined pages have multi-page provenance; original pages remain available for review.
+        self.pages.append(joined)
+        self.refresh_pages()
+        self.status.set("跨页表格已追加，导出时请选择合并项；原始页保留供核对。")
+
+    def export_direct(self):
+        if not self.editable():
+            return
+        selected = self.selected_pages() or self.pages
+        directory = filedialog.askdirectory(parent=self, title="输出目录（已有文件不会覆盖）")
+        if not directory or not selected:
+            return
+        pages = deepcopy(selected)
+        def work(progress):
+            grouped = {}
+            for page in pages:
+                grouped.setdefault(page.source, []).append(page)
+            success, errors = [], []
+            for source, group in grouped.items():
+                try:
+                    progress(f"转换 {Path(source).name}")
+                    success.append(export_pages(group, Path(directory), Path(source).stem))
+                except Exception as exc:
+                    errors.append(f"{Path(source).name}：{exc}")
+            return success, errors
+        def complete(result):
+            success, errors = result
+            self.status.set(f"直接转换成功 {len(success)}；失败 {len(errors)}。输出：{directory}")
+            show_info("转换结果", self.status.get() + ("\n" + "\n".join(errors) if errors else ""), parent=self)
+        self.run_job(work, complete)
+
+    def pages_to_records(self):
+        if not self.editable():
+            return
+        for page in self.selected_pages():
+            self.records.append(page_record(page))
+        self.refresh_records()
+        self.tabs.select(self.fill_tab)
+
+    def import_excel(self):
+        if not self.editable():
+            return
+        path = filedialog.askopenfilename(parent=self, title="选择 Excel 数据源", filetypes=[("Excel", "*.xlsx *.xlsm")])
+        if not path:
+            return
+        path = Path(path).resolve()
+        try:
+            metadata = inspect_excel(path)
+        except Exception as exc:
+            show_error("无法读取", str(exc), parent=self)
+            return
+        if not self.claim_dialog("import_preview", "导入客户明细"):
+            return
+        dialog = tk.Toplevel(self)
+        self.track_dialog("import_preview", dialog)
+        apply_window_theme(dialog)
+        dialog.title("导入客户明细：核对表头和数据范围")
+        dialog.geometry("1180x620")
+        dialog.minsize(900, 480)
+        ttk.Label(dialog, text="选择要导入的工作表", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        selected_sheet = tk.StringVar(value=next(iter(metadata)))
+        combo = Combobox(dialog, textvariable=selected_sheet, values=list(metadata), state="readonly", width=30, bg=WINDOW_BG)
+        combo.pack(anchor="w", padx=14, pady=(2, 8))
+        ttk.Label(dialog, text="表格预览（仅展示前 8 条示例；点击导入后会读取下方范围内的全部数据）",
+                  foreground=MUTED).pack(anchor="w", padx=14, pady=(2, 5))
+        preview_frame = ttk.Frame(dialog)
+        preview_frame.pack(fill="both", expand=True, padx=14)
+        max_columns = max(info["columns"] for info in metadata.values())
+        preview_columns = ("source_row", *(f"c{i}" for i in range(1, max_columns + 1)))
+        preview = ttk.Treeview(preview_frame, columns=preview_columns, show="headings", height=9)
+        preview.heading("source_row", text="原表行号")
+        preview.column("source_row", width=65, minwidth=60, stretch=False, anchor="center")
+        for i in range(1, max_columns + 1):
+            key = f"c{i}"
+            preview.heading(key, text=f"第{i}列")
+            preview.column(key, width=135, minwidth=90, stretch=False)
+        preview_y = ttk.Scrollbar(preview_frame, orient="vertical", command=preview.yview)
+        preview_x = ttk.Scrollbar(dialog, orient="horizontal", command=preview.xview)
+        preview.configure(yscrollcommand=preview_y.set, xscrollcommand=preview_x.set)
+        preview.pack(side="left", fill="both", expand=True)
+        preview_y.pack(side="right", fill="y")
+        preview_x.pack(fill="x", padx=14)
+        ttk.Label(dialog, text="确认数据范围", font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
+        inputs = ttk.Frame(dialog, padding=(14, 4, 14, 12))
+        inputs.pack(fill="x")
+        duplicate_hint = tk.StringVar()
+        ttk.Label(dialog, textvariable=duplicate_hint, foreground=WARNING_TEXT,
+                  wraplength=1100, justify="left").pack(anchor="w", padx=14)
+        header, start, end = tk.StringVar(value="1"), tk.StringVar(value="2"), tk.StringVar()
+        summary = tk.StringVar()
+        def update_preview(*args):
+            info = metadata[selected_sheet.get()]
+            candidates = [(sum(bool(v) for v in row), i) for i, row in enumerate(info["preview"], 1)]
+            guess = max(candidates, key=lambda item: item[0])[1] if candidates else 1
+            header.set(str(guess))
+            start.set(str(guess + 1))
+            end.set(str(info["last_data_row"]))
+            preview.delete(*preview.get_children())
+            headers = info["preview"][guess - 1] if info["preview"] else []
+            for column in range(1, max_columns + 1):
+                name = headers[column - 1].strip() if column <= len(headers) else ""
+                preview.heading(f"c{column}", text=name or f"第{column}列")
+            candidate_set = set(info["candidate_rows"])
+            sample_rows = [row_number for row_number in sorted(candidate_set)
+                           if start.get().isdigit() and int(start.get()) <= row_number <= info["last_data_row"]][:8]
+            for row_number in sample_rows:
+                values = info["preview"][row_number - 1] if row_number <= len(info["preview"]) else []
+                preview.insert("", "end", values=(row_number, *(values + [""] * (max_columns - len(values)))))
+            update_summary()
+        combo.bind("<<ComboboxSelected>>", update_preview)
+        def update_summary(*args):
+            info = metadata[selected_sheet.get()]
+            try:
+                first, last = int(start.get()), int(end.get())
+                if first < 1 or last < first:
+                    raise ValueError
+                total = sum(first <= row <= last for row in info["candidate_rows"])
+                summary.set(f"预计导入 {total} 条（第 {first}–{last} 行；空行和只有说明文字的行不计入预估）")
+                header_row = int(header.get()) if header.get().isdigit() else 0
+                names = []
+                if 0 < header_row <= len(info["preview"]):
+                    names = [str(value).strip() for value in info["preview"][header_row - 1]
+                             if str(value).strip()]
+                repeated = sorted({name for name in names if names.count(name) > 1})
+                if repeated:
+                    duplicate_hint.set("表头存在重复列名：" + "、".join(repeated[:5])
+                                       + "。导入时会自动编号为「列名 (2)」，请在字段对应里确认，或先修改表头再导入。")
+                else:
+                    duplicate_hint.set("")
+            except ValueError:
+                summary.set("请检查起始行和结束行，结束行必须大于或等于起始行。")
+        for variable in (header, start, end):
+            variable.trace_add("write", update_summary)
+        ttk.Label(inputs, text="表头所在行").pack(side="left", padx=(0, 4))
+        Entry(inputs, textvariable=header, width=7, bg=WINDOW_BG).pack(side="left", padx=(0, 12))
+        ttk.Label(inputs, text="第一条数据行").pack(side="left", padx=(0, 4))
+        Entry(inputs, textvariable=start, width=7, bg=WINDOW_BG).pack(side="left", padx=(0, 12))
+        ttk.Label(inputs, text="最后一条数据行").pack(side="left", padx=(0, 4))
+        Entry(inputs, textvariable=end, width=7, bg=WINDOW_BG).pack(side="left", padx=(0, 12))
+        ttk.Label(inputs, textvariable=summary, foreground=ACCENT).pack(side="left", padx=8)
+        def submit():
+            try:
+                params = selected_sheet.get(), int(header.get()), int(start.get()), int(end.get())
+                if not summary.get().startswith("预计导入"):
+                    raise ValueError("请先确认有效的数据范围")
+                key = f"{path}|{params}"
+                if key in self.imported:
+                    raise ValueError("该文件和数据范围已经导入")
+            except ValueError as exc:
+                show_error("范围错误", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+            def complete(records):
+                self.records.extend(records)
+                self.imported.add(key)
+                self.refresh_records()
+                index = self.current_template()
+                confirmed = bool(index is not None
+                                 and self.templates[index][0].get("mappings_confirmed"))
+                if confirmed:
+                    self.status.set(f"导入 {len(records)} 条记录，字段对应已就绪，可直接批量导出。")
+                else:
+                    self.status.set(f"导入 {len(records)} 条记录。请先点击“字段对应”，再逐条核对业务冲突。")
+            def work(progress):
+                progress("正在读取工作簿…")
+                return read_excel(path, *params, progress=progress)
+            self.run_job(work, complete)
+        Button(inputs, text="导入预计条数", command=submit, kind="primary", bg=WINDOW_BG, height=30).pack(side="right")
+        update_preview()
+
+    def default_templates(self):
+        if not self.editable():
+            return
+        directory = filedialog.askdirectory(parent=self, title="保存可复用回单模板")
+        if directory:
+            for direction in ("汇入", "汇出"):
+                self._load_template(create_receipt_template(Path(directory), direction))
+            self.refresh_templates()
+            self.status.set("已建立汇入、汇出两个可编辑模板。请先完成字段对应，再填写公共信息和逐条核对。")
+
+    def _load_template(self, path):
+        path = Path(path).resolve()
+        config, book_path = load_template(path)
+        if path in self.template_paths:
+            self.templates[self.template_paths.index(path)] = (config, book_path)
+        else:
+            self.template_paths.append(path)
+            self.templates.append((config, book_path))
+
+    def load_bundled_templates(self):
+        from .runtime import resource_root
+        directory = resource_root() / "templates"
+        custom_directory = user_root() / "templates"
+        portable = portable_templates_root()
+        for path in sorted(directory.glob("*.json")):
+            try:
+                user_path = persist_bundled_template(path, custom_directory)
+                self._load_template(user_path)
+            except Exception as exc:
+                show_error("随程序提供的模板不可用", f"{path.name}：{exc}", parent=self)
+        # 程序目录旁的可编辑模板（用户可自行增删，不复制到账号目录）
+        if portable.is_dir():
+            for path in sorted(portable.rglob("*.json")):
+                try:
+                    self._load_template(path)
+                except Exception as exc:
+                    show_error("程序目录模板不可用", f"{path.name}：{exc}", parent=self)
+        for path in sorted(custom_directory.rglob("*.json")):
+            if path.is_relative_to(custom_directory / "bundled"):
+                continue
+            if portable.is_dir() and path.is_relative_to(portable):
+                continue
+            try:
+                self._load_template(path)
+            except Exception as exc:
+                show_error("自定义模板不可用", f"{path.name}：{exc}", parent=self)
+        self.refresh_templates()
+
+    def template_import_root(self):
+        """导入的模板优先落在程序目录旁的 templates，跟着软件文件夹一起拷走。
+        该目录不可写时（例如装进 Program Files）退回本机账号目录，避免直接失败。"""
+        portable = portable_templates_root()
+        try:
+            portable.mkdir(parents=True, exist_ok=True)
+            probe = portable / ".write_probe"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+            return portable, True
+        except Exception:
+            return user_root() / "templates", False
+
+    def import_xlsx_template(self):
+        if not self.editable():
+            return
+        source = filedialog.askopenfilename(parent=self, title="导入手工绘制的 XLSX 模板",
+                                            filetypes=[("Excel 工作簿", "*.xlsx")])
+        if not source:
+            return
+        try:
+            root, portable = self.template_import_root()
+            path = import_template(Path(source), root)
+            self._load_template(path)
+            self.refresh_templates()
+            self.template_choice.current(self.template_paths.index(path.resolve()))
+            self.mapping()
+            where = (f"程序目录（{root}），跟着软件文件夹走" if portable
+                     else f"本机目录（{root}），换机器或重装需手动复制")
+            if self.templates[self.current_template()][0].get("fields"):
+                self.status.set(f"模板已导入到{where}；确认字段对应后即可用于本批导出。")
+            else:
+                self.status.set(f"模板已导入到{where}；请在字段对应中逐项添加字段和目标单元格。")
+        except Exception as exc:
+            show_error("模板导入失败", str(exc), parent=self)
+
+    def add_template(self):
+        if not self.editable():
+            return
+        paths = filedialog.askopenfilenames(parent=self, title="加载模板配置（可多选汇入/汇出）", filetypes=[("模板配置", "*.json")])
+        loaded = []
+        for path in paths:
+            try:
+                loaded.append(self._persist_template(Path(path)))
+            except Exception as exc:
+                show_error("模板无效", f"{Path(path).name}：{exc}", parent=self)
+        self.refresh_templates()
+        if loaded:
+            # 加载后直接切到新模板，避免用户以为没加载成功而导出成旧模板
+            self.template_choice.current(self.template_paths.index(loaded[-1]))
+            self.refresh_records()
+
+    def _persist_template(self, path: Path) -> Path:
+        """把外部模板（json + 工作簿）复制进用户模板目录并载入，保证重启后仍在。"""
+        path = path.resolve()
+        config, book_path = load_template(path)
+        templates_root = (user_root() / "templates").resolve()
+        portable = portable_templates_root().resolve()
+        if path.is_relative_to(templates_root) or (portable.is_dir() and path.is_relative_to(portable)):
+            self._load_template(path)
+            return path
+        digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:8]
+        safe = "".join(ch if ch.isalnum() or ch in "-_（）()" else "_" for ch in config["name"])[:40]
+        folder = templates_root / f"{safe}_{digest}"
+        folder.mkdir(parents=True, exist_ok=True)
+        target_json = folder / "template.json"
+        shutil.copy2(path, target_json)
+        shutil.copy2(book_path, folder / book_path.name)
+        data = json.loads(target_json.read_text(encoding="utf-8"))
+        data["workbook"] = book_path.name
+        target_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._load_template(target_json)
+        return target_json
+
+    def _pattern_preview(self, pattern: str) -> str:
+        if not self.records:
+            return "（导入数据后这里显示真实文件名）"
+        record = self.records[0]
+        config, _ = self.config_for(record) or (None, None)
+        direction, values = "", {}
+        if config:
+            try:
+                direction, values, _ = validate_record(record, config, self.common)
+            except Exception:
+                pass
+        return build_export_name(pattern, values, direction, record, 1, config or {}) + ".xlsx"
+
+    def _insert_pattern(self, entry, variable, text: str):
+        field = getattr(entry, "_field", None)
+        try:
+            position = field.index("insert") if field is not None else len(variable.get())
+        except Exception:
+            position = len(variable.get())
+        current = variable.get()
+        variable.set(current[:position] + text + current[position:])
+        try:
+            field.icursor(position + len(text))
+            field.focus_set()
+        except Exception:
+            pass
+
+    def edit_filename(self):
+        if not self.editable():
+            return
+        if not self.claim_dialog("filename", "导出文件名规则"):
+            return
+        dialog = tk.Toplevel(self)
+        self.track_dialog("filename", dialog)
+        apply_window_theme(dialog)
+        dialog.title("导出文件名规则")
+        dialog.geometry("820x340")
+        dialog.minsize(680, 320)
+        dialog.configure(bg=DIALOG_BG)
+
+        tk.Label(dialog, text="文件名由变量拼接，对所有模板生效；留空时使用默认规则。",
+                 bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", padx=16, pady=(14, 6))
+        pattern_var = tk.StringVar(value=self.filename_pattern)
+        entry = Entry(dialog, textvariable=pattern_var, width=96, bg=DIALOG_BG)
+        entry.pack(fill="x", padx=16)
+
+        chips = tk.Frame(dialog, bg=DIALOG_BG)
+        chips.pack(fill="x", padx=16, pady=(10, 2))
+        tk.Label(chips, text="插入变量：", bg=DIALOG_BG, fg=TEXT, font=(FONT_FAMILY, 9)).grid(
+            row=0, column=0, rowspan=2, sticky="w", padx=(0, 6))
+        for index, name in enumerate(FILENAME_FIELDS):
+            Button(chips, text=name, kind="secondary", bg=DIALOG_BG, height=26,
+                   command=lambda n=name: self._insert_pattern(entry, pattern_var, "{" + n + "}")
+                   ).grid(row=index // 5, column=index % 5 + 1, sticky="w", padx=2, pady=2)
+
+        tk.Label(dialog, text="序号可写成 {序号:03d} 补足三位；金额可写成 {金额:,.2f} 加千分位。",
+                 bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 8)).pack(anchor="w", padx=16, pady=(6, 0))
+
+        preview_var = tk.StringVar()
+        tk.Label(dialog, text="预览（第一条记录）：", bg=DIALOG_BG, fg=TEXT,
+                 font=(FONT_FAMILY, 9)).pack(anchor="w", padx=16, pady=(12, 2))
+        tk.Label(dialog, textvariable=preview_var, bg=DIALOG_BG, fg=ACCENT,
+                 font=(FONT_FAMILY, 10)).pack(anchor="w", padx=16)
+
+        def refresh_preview(*_args):
+            preview_var.set(self._pattern_preview(pattern_var.get()))
+
+        pattern_var.trace_add("write", refresh_preview)
+        refresh_preview()
+
+        actions = tk.Frame(dialog, bg=DIALOG_BG)
+        actions.pack(side="bottom", fill="x", padx=16, pady=16)
+        Button(actions, text="恢复默认", kind="quiet", bg=DIALOG_BG, height=30,
+               command=lambda: pattern_var.set(DEFAULT_FILENAME_PATTERN)).pack(side="left")
+        def save():
+            value = pattern_var.get().strip() or DEFAULT_FILENAME_PATTERN
+            self.filename_pattern = value
+            settings = load_settings()
+            settings["filename_pattern"] = value
+            try:
+                save_settings(settings)
+            except Exception as exc:
+                show_error("保存失败", str(exc), parent=dialog)
+                return
+            self.status.set(f"导出文件名规则已保存：{value}")
+            dialog.destroy()
+        Button(actions, text="保存", command=save, kind="primary", bg=DIALOG_BG, height=30).pack(side="right")
+        Button(actions, text="取消", command=dialog.destroy, kind="secondary",
+               bg=DIALOG_BG, height=30).pack(side="right", padx=(0, 8))
+
+    def delete_template(self):
+        if not self.editable():
+            return
+        index = self.current_template()
+        if index is None:
+            show_info("删除模板", "当前没有选中的模板。", parent=self)
+            return
+        config, path = self.templates[index]
+        if not ask_yes_no("删除模板",
+                          f"确定删除当前模板「{config['name']}」？\n\n{path}\n\n模板会移到回收目录，可手动恢复。",
+                          parent=self):
+            return
+        resolved = path.resolve()
+        templates_root = (user_root() / "templates").resolve()
+        portable = portable_templates_root().resolve()
+        if resolved.is_relative_to(templates_root / "bundled"):
+            show_info("删除模板", "这是随程序提供的模板，不能删除。", parent=self)
+            return
+        del self.templates[index]
+        del self.template_paths[index]
+        # 不直接删除：移到回收目录，误删可恢复
+        recycle = user_root() / "deleted_templates"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        moved = None
+        try:
+            if resolved.is_relative_to(templates_root) or (portable.is_dir() and resolved.is_relative_to(portable)):
+                folder = resolved.parent
+                recycle.mkdir(parents=True, exist_ok=True)
+                if folder.name in ("templates", "portable_templates"):
+                    target = recycle / f"{resolved.stem}_{stamp}{resolved.suffix}"
+                    shutil.move(str(resolved), str(target))
+                else:
+                    target = recycle / f"{folder.name}_{stamp}"
+                    shutil.move(str(folder), str(target))
+                moved = target
+        except Exception as exc:
+            show_error("删除模板", f"模板已从列表移除，但文件移动失败：{exc}", parent=self)
+        self.refresh_templates()
+        if moved:
+            self.status.set(f"已删除模板：{config['name']}（备份在回收目录）")
+            show_info("已删除模板", f"模板已移到：\n{moved}\n\n需要恢复时把文件夹移回原处即可。", parent=self)
+        else:
+            self.status.set(f"已删除模板：{config['name']}")
+
+    def refresh_templates(self):
+        old = self.template_choice.current()
+        self.template_choice["values"] = [config["name"] for config, _ in self.templates]
+        if self.templates:
+            self.template_choice.current(min(max(0, old), len(self.templates) - 1))
+        self.refresh_records()
+
+    def reload_templates(self):
+        for path in list(self.template_paths):
+            self._load_template(path)
+        self.refresh_templates()
+
+    def current_template(self):
+        index = self.template_choice.current()
+        return index if index >= 0 and index < len(self.templates) else None
+
+    def edit_template(self):
+        if not self.editable():
+            return
+        index = self.current_template()
+        if index is not None:
+            config, path = self.templates[index]
+            key = f"template:{self.template_paths[index]}"
+            if not self.claim_dialog(key, "模板校正"):
+                return
+            page = Page.from_dict(config["source_page"]) if config.get("source_page") else None
+            self.track_dialog(key, WorkbookEditor(self, path, self.template_paths[index], page,
+                                                  self.reload_templates))
+
+    def edit_common(self):
+        if not self.editable():
+            return
+        if not self.claim_dialog("common", "本批公共信息"):
+            return
+        dialog = tk.Toplevel(self)
+        self.track_dialog("common", dialog)
+        apply_window_theme(dialog)
+        dialog.title("本批公共信息")
+        dialog.configure(bg=DIALOG_BG)
+        variables = {}
+        for i, (key, value) in enumerate(self.common.items()):
+            tk.Label(dialog, text=key, bg=DIALOG_BG, fg=TEXT, font=BODY_FONT).grid(row=i, column=0, padx=(16, 8), pady=8)
+            variables[key] = tk.StringVar(value=value)
+            Entry(dialog, textvariable=variables[key], width=55, bg=DIALOG_BG).grid(row=i, column=1, padx=(0, 16))
+        def save():
+            self.common = {key: var.get() for key, var in variables.items()}
+            for record in self.records:
+                record.output = record.error = record.pdf_output = record.pdf_error = ""
+            self.refresh_records()
+            dialog.destroy()
+        Button(dialog, text="用于本批", command=save, kind="primary", bg=DIALOG_BG, height=30).grid(
+            row=len(variables), column=1, sticky="e", padx=(0, 16), pady=12)
+
+    def mapping(self):
+        if not self.editable():
+            return
+        index = self.current_template()
+        if index is None:
+            show_info("字段对应", "请先建立或加载目标模板。", parent=self)
+            return
+        config = self.templates[index][0]
+        if not self.claim_dialog("mapping", "字段对应"):
+            return
+        dialog = tk.Toplevel(self)
+        self.track_dialog("mapping", dialog)
+        apply_window_theme(dialog)
+        dialog.title(f"字段对应与填写位置 — {config['name']}（需明确确认）")
+        dialog.geometry("1040x750")
+        picker_row = tk.Frame(dialog, bg=HEADER_BG)
+        picker_row.pack(fill="x")
+        tk.Label(picker_row, text="模板", bg=HEADER_BG, fg=TEXT,
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(12, 6), pady=(10, 2))
+        picker = Combobox(picker_row, values=[c["name"] for c, _ in self.templates],
+                          state="readonly", width=46, bg=HEADER_BG)
+        picker.pack(side="left", pady=(10, 2))
+        picker.current(index)
+
+        def switch_template(_event=None):
+            chosen = picker.current()
+            if chosen is None or chosen < 0 or chosen == index:
+                return
+            self.template_choice.current(chosen)
+            self.refresh_records()
+            dialog.destroy()
+            self.mapping()
+
+        picker.bind("<<ComboboxSelected>>", switch_template)
+
+        if config.get("fields"):
+            hint = "已按列名预填候选对应，请逐项核对后保存。可输入 公共:本方户名 或 固定:内容；编号不会自动互相替代。"
+        else:
+            hint = "这是普通手绘模板，未检测到占位符。请逐项填写业务字段和目标单元格/区域，再选择来源后保存。"
+        band = tk.Frame(dialog, bg=HEADER_BG)
+        band.pack(fill="x")
+        tk.Label(band, text=hint, bg=HEADER_BG, fg=MUTED, font=(FONT_FAMILY, 9),
+                 wraplength=980, justify="left", anchor="w").pack(fill="x", padx=12, pady=8)
+        tk.Frame(band, bg=BORDER, height=1).pack(fill="x")
+        tree = ttk.Treeview(dialog, columns=("field", "cell", "source", "required"), show="headings")
+        for key, label, width in (("field", "业务字段", 180), ("cell", "目标区域", 140), ("source", "来源字段 / 公共值 / 固定值", 480), ("required", "必填", 70)):
+            tree.heading(key, text=label)
+            tree.column(key, width=width)
+        tree.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        fields = dict(config["fields"])
+        mappings = dict(config.get("mappings", {}))
+        required = set(config.get("required", []))
+        try:
+            book = load_workbook(self.templates[index][1], read_only=True)
+            try:
+                sheet_names = list(book.sheetnames)
+            finally:
+                book.close()
+        except Exception as exc:
+            show_error("字段对应", f"无法读取模板工作表：{exc}", parent=dialog)
+            dialog.destroy()
+            return
+        sheet_var = tk.StringVar(value=config.get("sheet", sheet_names[0] if sheet_names else ""))
+        if config.get("kind") == "receipt":
+            for field in ("对方户名", "对方账号", "对方开户行", "本方户名", "本方账号", "本方开户行", "转入金额", "转出金额", "回单类型"):
+                fields.setdefault(field, "")
+        sources = sorted({key for record in self.records for key in record.fields})
+        candidates = ["", *sources, *("公共:" + key for key in self.common)]
+        for field, source in suggest_field_mappings(fields, sources, self.common).items():
+            mappings.setdefault(field, source)
+        controls = ttk.Frame(dialog, padding=10)
+        controls.pack(fill="x")
+        name_var, cell_var, source_var, required_var = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.BooleanVar()
+        Button(controls, text="应用此行", command=lambda: apply(), kind="secondary", bg=WINDOW_BG,
+               height=30).pack(side="right", padx=(6, 0))
+        ttk.Checkbutton(controls, text="必填", variable=required_var).pack(side="right")
+        if len(sheet_names) > 1:
+            ttk.Label(controls, text="目标工作表").pack(side="left")
+            Combobox(controls, textvariable=sheet_var, values=sheet_names, state="readonly",
+                     width=20, bg=WINDOW_BG).pack(side="left", padx=(4, 8))
+        else:
+            ttk.Label(controls, text="目标工作表").pack(side="left")
+            tk.Label(controls, text=sheet_names[0] if sheet_names else "—", bg=PANEL_BG, fg=TEXT,
+                     padx=8, pady=2, font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 4))
+            tk.Label(controls, text="(模板仅此一个)", bg=WINDOW_BG, fg=MUTED,
+                     font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 8))
+        for label, var, width in (("业务字段", name_var, 12), ("目标区域", cell_var, 12)):
+            ttk.Label(controls, text=label).pack(side="left")
+            Entry(controls, textvariable=var, width=width, bg=WINDOW_BG).pack(side="left", padx=(4, 10))
+        ttk.Label(controls, text="来源").pack(side="left")
+        Combobox(controls, textvariable=source_var, values=candidates, state="normal", width=16,
+                 bg=WINDOW_BG).pack(side="left", padx=4, fill="x", expand=True)
+        def refresh():
+            tree.delete(*tree.get_children())
+            for field, region in fields.items():
+                tree.insert("", "end", iid=field, values=(field, region, mappings.get(field, ""), "是" if field in required else ""))
+        def select(event=None):
+            if tree.selection():
+                field = tree.selection()[0]
+                name_var.set(field)
+                cell_var.set(fields[field])
+                source_var.set(mappings.get(field, ""))
+                required_var.set(field in required)
+        tree.bind("<<TreeviewSelect>>", select)
+        def apply():
+            field = name_var.get().strip()
+            if not field:
+                return
+            fields[field] = cell_var.get().strip()
+            mappings[field] = source_var.get().strip()
+            if required_var.get():
+                required.add(field)
+            else:
+                required.discard(field)
+            refresh()
+        tk.Frame(dialog, bg=CARD_DIVIDER, height=1).pack(fill="x", pady=(4, 0))
+        buttons = tk.Frame(dialog, bg=WINDOW_BG)
+        buttons.pack(fill="x", padx=8, pady=8)
+        def suggest():
+            mappings.update(suggest_field_mappings(fields, sources, self.common))
+            refresh()
+        def delete():
+            for field in tree.selection():
+                fields.pop(field, None)
+                mappings.pop(field, None)
+                required.discard(field)
+            refresh()
+        def save():
+            configured_fields = {key: region for key, region in fields.items() if region}
+            if not configured_fields:
+                show_warning("字段对应未完成", "请至少添加一个业务字段，并填写目标单元格或区域，例如 B5 或 C8:D8。", parent=dialog)
+                return
+            if sheet_var.get().strip() not in sheet_names:
+                show_warning("字段对应未完成", "请选择有效的目标工作表。", parent=dialog)
+                return
+            edited_config = {**config, "sheet": sheet_var.get().strip(), "fields": fields, "required": sorted(required)}
+            missing = missing_template_mappings(edited_config, required, mappings)
+            if missing:
+                show_warning("字段对应未完成", "以下必需业务字段尚未指定来源：\n" + "、".join(missing) +
+                             "\n\n请在表格中选择来源列，或填写公共值/固定值后再保存。", parent=dialog)
+                return
+            try:
+                targets = related_receipt_template_indices(self.templates, index)
+                updated_configs = []
+                for target in targets:
+                    updated = deepcopy(self.templates[target][0])
+                    if target == index:
+                        updated["fields"] = {key: region for key, region in fields.items() if region}
+                        updated["required"] = sorted(required)
+                    updated["mappings"] = {key: value for key, value in mappings.items() if value}
+                    updated["mappings_confirmed"] = True
+                    temporary = self.template_paths[target].with_suffix(".validate.json")
+                    try:
+                        save_json(temporary, updated)
+                        load_template(temporary)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    updated_configs.append((target, updated))
+                for target, updated in updated_configs:
+                    save_json(self.template_paths[target], updated)
+                self.reload_templates()
+                for record in self.records:
+                    record.output = record.error = record.pdf_output = record.pdf_error = ""
+                dialog.destroy()
+                self.refresh_records()
+                if len(targets) == 2:
+                    self.status.set("字段对应已保存，并同步到汇入、汇出模板。")
+            except Exception as exc:
+                show_error("字段对应无效", str(exc), parent=dialog)
+        Button(buttons, text="填入同名候选（仍需核对）", command=suggest, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left")
+        Button(buttons, text="删除字段", command=delete, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=8)
+        Button(buttons, text="按列名重新匹配", command=suggest, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=8)
+        Button(buttons, text="确认对应并保存", command=save, kind="primary", bg=WINDOW_BG, height=30).pack(side="right")
+        for field, source in suggest_field_mappings(fields, sources, self.common).items():
+            mappings.setdefault(field, source)
+        refresh()
+
+    def config_for(self, record):
+        index = self.current_template()
+        if index is None:
+            return None
+        config, path = self.templates[index]
+        # 通用回单模板（direction 为空）按用户选择直接使用；
+        # 只有模板本身限定了方向（内置汇入/汇出）时，才按记录方向择一。
+        if config.get("kind") == "receipt" and config.get("direction"):
+            direction, _, _ = direction_and_issues(record, config.get("mappings", {}), self.common)
+            for candidate, candidate_path in self.templates:
+                if candidate.get("kind") == "receipt" and candidate.get("direction") == direction:
+                    return candidate, candidate_path
+        return config, path
+
+    def update_template_hint(self):
+        """说明当前模板是按方向自动选择，还是汇入/汇出通用的单一模板。"""
+        index = self.current_template()
+        if index is None:
+            self.template_hint.set("")
+            return
+        config = self.templates[index][0]
+        if config.get("kind") != "receipt":
+            hint = ""
+        elif config.get("direction"):
+            hint = "回单会按已确认的汇入/汇出方向，在汇入与汇出模板之间自动选择。"
+        else:
+            hint = "当前模板未限定方向，汇入与汇出记录都用它导出。"
+        if config.get("kind") == "receipt" and not config.get("mappings_confirmed"):
+            hint = "首次使用请先点「字段对应」完成字段映射。" + (f"　{hint}" if hint else "")
+        self.template_hint.set(hint)
+
+    def refresh_records(self):
+        self.update_template_hint()
+        self.record_tree.delete(*self.record_tree.get_children())
+        counts = {"待字段对应": 0, "待核对": 0, "可导出": 0, "已导出": 0, "已跳过": 0, "导出失败": 0}
+        for i, record in enumerate(self.records, 1):
+            config = self.config_for(record)
+            direction, amount, issues = "", "", ["请配置目标模板"]
+            mappings_ready = False
+            if config:
+                try:
+                    mappings_ready = bool(config[0].get("mappings_confirmed"))
+                    direction, values, issues = validate_record(record, config[0], self.common)
+                    amount = str(values.get("金额", "") or "")
+                except Exception as exc:
+                    issues = [str(exc)]
+            status, tag = record_status(record, issues, mappings_ready)
+            if status.startswith("待核对"):
+                counts["待核对"] += 1
+            else:
+                counts[status] = counts.get(status, 0) + 1
+            preview = record_preview(record, direction, amount, issues)
+            dot = self.dot_images.get(direction, self.dot_images[""])
+            tags = (tag, "band") if i % 2 == 0 else (tag,)
+            self.record_tree.insert("", "end", iid=record.id, text=f"{i:02d}", image=dot,
+                                    values=(*preview, status), tags=tags)
+        self.count_vars["total"].set(f"总 {len(self.records)}")
+        self.count_vars["ready"].set(f"可导出 {counts['可导出']}")
+        self.count_vars["review"].set(f"待核对 {counts['待核对']}")
+        self.count_vars["exported"].set(f"已导出 {counts['已导出']}")
+        if self.records:
+            self.empty_state.place_forget()
+            self.records_summary.set("双击记录查看来源单元格与核对提示。")
+        else:
+            self.empty_state.place(relx=0.5, rely=0.5, anchor="center")
+            self.records_summary.set("导入 Excel 后，记录与核对状态会显示在此。")
+        self.draw_flow()
+
+    def selected_records(self):
+        ids = set(self.record_tree.selection())
+        return [record for record in self.records if record.id in ids]
+
+    def edit_record(self):
+        if not self.editable() or not self.selected_records():
+            return
+        records = self.records
+        record_ids = [item.id for item in records]
+        record_index = record_ids.index(self.selected_records()[0].id)
+        if not self.claim_dialog("record_edit", "逐条核对"):
+            return
+        dialog = tk.Toplevel(self)
+        self.track_dialog("record_edit", dialog)
+        apply_window_theme(dialog)
+        dialog.title("逐条核对：修改内容与原始 Excel 对照")
+        width = min(1240, max(900, self.winfo_screenwidth() - 40))
+        height = min(760, max(600, self.winfo_screenheight() - 60))
+        dialog.geometry(f"{width}x{height}")
+        dialog.minsize(min(900, width), min(600, height))
+        position = ttk.Frame(dialog, padding=(10, 8, 10, 4))
+        position.pack(fill="x")
+        position_text = tk.StringVar()
+        ttk.Label(position, textvariable=position_text, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        issue_text = tk.StringVar()
+        ttk.Label(dialog, textvariable=issue_text, foreground=DANGER_TEXT, wraplength=1180,
+                  justify="left").pack(anchor="w", fill="x", padx=12, pady=(0, 4))
+        pane = ttk.Panedwindow(dialog, orient="horizontal")
+        pane.pack(fill="both", expand=True, padx=10, pady=6)
+        review_side = ttk.Frame(pane, padding=5)
+        source_side = ttk.Frame(pane, padding=5)
+        pane.add(review_side, weight=3)
+        pane.add(source_side, weight=2)
+        ttk.Label(review_side, text="核对字段（双击可修改）", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 5))
+        tree = ttk.Treeview(review_side, columns=("field", "original", "current", "state"), show="headings", selectmode="extended")
+        for key, label, column_width in (("field", "模板字段", 125), ("original", "导入值", 180), ("current", "核对后内容", 190), ("state", "状态", 100)):
+            tree.heading(key, text=label)
+            tree.column(key, width=column_width, minwidth=75, stretch=key in ("original", "current"))
+        tree.pack(fill="both", expand=True)
+        ttk.Label(source_side, text="原始 Excel 当前行（只读）", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 5))
+        source_location = tk.StringVar()
+        ttk.Label(source_side, textvariable=source_location, foreground=MUTED, wraplength=430).pack(anchor="w", pady=(0, 5))
+        raw_tree = ttk.Treeview(source_side, columns=("field", "value"), show="headings")
+        raw_tree.heading("field", text="原表列名")
+        raw_tree.heading("value", text="原始单元格内容")
+        raw_tree.column("field", width=135, minwidth=90, stretch=False)
+        raw_tree.column("value", width=285, minwidth=140, stretch=True)
+        raw_tree.pack(fill="both", expand=True)
+        def refresh():
+            record = records[record_index]
+            tree.delete(*tree.get_children())
+            for field in dict.fromkeys([*record.fields, *record.edits]):
+                value = record.fields.get(field, Value())
+                state = "人工修改" if field in record.edits else (
+                    "空值已确认" if field in record.confirmed and not record.text(field).strip() else
+                    "已核对" if field in record.confirmed else value.state)
+                tree.insert("", "end", iid=field, values=(field, value.text, record.text(field),
+                                                        state))
+            raw_tree.delete(*raw_tree.get_children())
+            for field, value in record.fields.items():
+                raw_tree.insert("", "end", values=(field, value.text))
+            source = next((value.source for value in record.fields.values() if value.source), "人工补充")
+            source_location.set(source)
+            position_text.set(f"第 {record_index + 1} / {len(records)} 条　·　{record_preview(record)[1]}")
+            config = self.config_for(record)
+            issue_text.set(review_issue_summary(record, config[0] if config else None, self.common))
+            self.refresh_records()
+        def edit():
+            if tree.selection():
+                record = records[record_index]
+                field = tree.selection()[0]
+                value = ask_text("人工修正", field, initialvalue=record.text(field), parent=dialog)
+                if value is not None:
+                    record.edit(field, value)
+                    refresh()
+        def confirm():
+            record = records[record_index]
+            fields = tree.selection()
+            if any(record.fields.get(key, Value()).state in ("formula_missing", "error", "precision") for key in fields):
+                show_info("请补充数据", "公式缓存缺失、错误或精度已丢失的值必须补充，不能仅点击确认。", parent=dialog)
+                return
+            record.confirmed.update(fields)
+            record.output = record.error = record.pdf_output = record.pdf_error = ""
+            refresh()
+        def add():
+            record = records[record_index]
+            field = ask_text("补充字段", "字段名称：", parent=dialog)
+            if field and field not in record.fields:
+                record.fields[field] = Value("", "人工补充", "blank")
+                refresh()
+        def finish():
+            record = records[record_index]
+            config = self.config_for(record)
+            if config and not config[0].get("mappings_confirmed"):
+                self.status.set("逐条核对已保存；还需回主界面完成“字段对应”，外部状态才会从“待字段对应”变为“待核对”。")
+            self.refresh_records()
+            dialog.destroy()
+        bar = ttk.Frame(dialog, padding=10)
+        bar.pack(fill="x")
+        def move(offset):
+            nonlocal record_index
+            record_index = max(0, min(len(records) - 1, record_index + offset))
+            refresh()
+        Button(bar, text="上一条", command=lambda: move(-1), kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=(0, 6))
+        Button(bar, text="下一条", command=lambda: move(1), kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=(0, 6))
+        for label, command in (("修改选中字段", edit), ("确认选中字段", confirm), ("补充字段", add)):
+            Button(bar, text=label, command=command, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=(0, 6))
+        Button(bar, text="导出当前记录", command=lambda: self._export_records([records[record_index]]),
+               kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=(0, 6))
+        Button(bar, text="完成核对", command=finish, kind="primary", bg=WINDOW_BG, height=30).pack(side="right")
+        tree.bind("<Double-1>", lambda event: edit())
+        dialog.protocol("WM_DELETE_WINDOW", finish)
+        refresh()
+
+    def confirm_direction(self, direction):
+        if self.editable():
+            for record in self.selected_records():
+                record.direction, record.direction_confirmed = direction, True
+                record.output = record.error = record.pdf_output = record.pdf_error = ""
+            self.refresh_records()
+
+    def skip_records(self):
+        if self.editable():
+            for record in self.selected_records():
+                record.skipped = not record.skipped
+            self.refresh_records()
+
+    def merge_records(self):
+        if not self.editable():
+            return
+        records = self.selected_records()
+        if len(records) < 2:
+            return
+        merged = Record()
+        for number, record in enumerate(records, 1):
+            for key, value in record.fields.items():
+                target = key if key not in merged.fields else f"{key} [记录{number}]"
+                merged.fields[target] = deepcopy(value)
+                if key in record.edits:
+                    merged.edits[target] = record.edits[key]
+            record.skipped = True
+        self.records.append(merged)
+        self.refresh_records()
+        self.status.set("已合并并保留各字段来源；原记录标为跳过，可恢复。请重新核对字段对应。")
+
+    def export_selected(self):
+        if not self.editable():
+            return
+        selected = self.selected_records()
+        if len(selected) != 1:
+            show_info("单条导出", "请先在列表中选中一条记录。", parent=self)
+            return
+        self._export_records(selected)
+
+    def export_batch(self, retry=False):
+        self._export_records(None, retry)
+
+    def export_pdf_selected(self):
+        if not self.editable():
+            return
+        selected = self.selected_records()
+        if len(selected) != 1:
+            show_info("PDF 导出", "请先在列表中选中一条记录。", parent=self)
+            return
+        self._export_pdfs(selected)
+
+    def export_pdf_batch(self, retry=False):
+        self._export_pdfs(None, retry)
+
+    def _export_pdfs(self, selected=None, retry=False):
+        if not self.editable() or not self.records:
+            return
+        source_records = selected if selected is not None else self.records
+        jobs, skipped, blocked = [], 0, {}
+        common = dict(self.common)
+        manifest_snapshots = []
+        for index, record in enumerate(source_records, 1):
+            template = self.config_for(record)
+            manifest_snapshots.append(manifest_record_snapshot(index, record, template, common))
+            if record.skipped or record.pdf_output or (retry and not record.pdf_error):
+                skipped += 1
+                continue
+            if not record.output or not Path(record.output).is_file():
+                blocked[record.id] = "请先导出 XLSX，再转换 PDF"
+            elif not template:
+                blocked[record.id] = "没有可用的输出模板"
+            else:
+                jobs.append((index, deepcopy(record), deepcopy(template)))
+        if not jobs:
+            show_warning("暂不能导出 PDF", "\n".join(dict.fromkeys(blocked.values())) or "没有待导出的记录。", parent=self)
+            return
+        directory = filedialog.askdirectory(parent=self, title="PDF 输出目录")
+        if not directory:
+            return
+        from .pdf_export import convert_excel_to_pdf
+        def work(progress):
+            results = []
+            cancelled = 0
+            for index, record, template in jobs:
+                if self.cancel_event.is_set():
+                    cancelled = len(jobs) - len(results)
+                    break
+                progress(f"转换第 {index} 条 PDF")
+                destination = Path(directory) / f"{index:03d}_{record.id[:8]}.pdf"
+                try:
+                    output = convert_excel_to_pdf(record.output, destination)
+                    results.append((record.id, str(output), ""))
+                except Exception as exc:
+                    results.append((record.id, "", str(exc)))
+            result_by_id = {record_id: (output, error) for record_id, output, error in results}
+            manifest_items = []
+            for item in manifest_snapshots:
+                record = item["record"]
+                output, error = result_by_id.get(record.id, (record.pdf_output, record.pdf_error))
+                status = "成功" if output and not error else "失败" if error else "待配置" if record.id in blocked else "已跳过"
+                manifest_items.append({**item, "status": status,
+                                       "reason": error or blocked.get(record.id, ""),
+                                       "pdf_output": output, "pdf_status": status})
+            try:
+                manifest = str(build_batch_manifest(manifest_items, Path(directory)))
+            except Exception as exc:
+                manifest = f"清单生成失败：{exc}"
+            return results, manifest, cancelled
+        def complete(result):
+            results, manifest, cancelled = result
+            by_id = {record.id: record for record in self.records}
+            for record_id, output, error in results:
+                by_id[record_id].pdf_output, by_id[record_id].pdf_error = output, error
+            successful = sum(bool(output) for _, output, _ in results)
+            failed = len(results) - successful
+            tail = f"；已取消 {cancelled} 条未处理" if cancelled else ""
+            self.status.set(f"PDF 成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}。清单：{manifest}")
+            show_info("PDF 转换结果", self.status.get(), parent=self)
+        self.run_job(work, complete)
+
+    def _export_records(self, selected=None, retry=False):
+        if not self.editable() or not self.records:
+            return
+        source_records = selected if selected is not None else self.records
+        common = dict(self.common)
+        jobs = []
+        skipped = 0
+        blocked = []
+        manifest_snapshots = []
+        for index, record in enumerate(source_records, 1):
+            template = self.config_for(record)
+            manifest_snapshots.append(manifest_record_snapshot(index, record, template, common))
+            if record.skipped or record.output or (retry and not record.error):
+                skipped += 1
+                continue
+            if not template:
+                blocked.append((record.id, "没有可用的输出模板"))
+                continue
+            if not template[0].get("mappings_confirmed"):
+                blocked.append((record.id, "字段对应关系尚未确认，请先点击“字段对应”"))
+                continue
+            jobs.append((index, deepcopy(record), deepcopy(template)))
+        if blocked and not jobs:
+            reasons = dict.fromkeys(reason for _, reason in blocked)
+            message = "\n".join(f"{reason}（{sum(item_reason == reason for _, item_reason in blocked)} 条）" for reason in reasons)
+            show_warning("暂不能导出", message + "\n\n请先完成字段对应或选择有效模板，再重新导出。", parent=self)
+            self.status.set(f"导出已停止：{len(blocked)} 条记录存在配置问题，未生成失败文件。")
+            return
+        missing_common = missing_batch_common(
+            [template[0].get("mappings", {}) for record in source_records
+             if (template := self.config_for(record)) and template[0].get("mappings_confirmed")],
+            common)
+        if missing_common:
+            show_warning("请填写本方公共信息", "本批还缺少：\n" + "、".join(missing_common) +
+                         "\n\n点击“本方信息”补齐后再导出。", parent=self)
+            self.status.set("导出已停止：本方公共信息不完整，未生成失败文件。")
+            return
+        directory = filedialog.askdirectory(parent=self, title="逐条 Excel 输出目录")
+        if not directory:
+            return
+        def work(progress):
+            results = []
+            result_by_id = {}
+            cancelled = 0
+            for index, record, template in jobs:
+                if self.cancel_event.is_set():
+                    cancelled = len(jobs) - len(results)
+                    break
+                progress(f"导出第 {index} 条")
+                try:
+                    if not template:
+                        path = export_extracted(record, Path(directory), index)
+                    else:
+                        path = export_record(record, template[0], template[1], Path(directory), common, index,
+                                             pattern=self.filename_pattern)
+                    result = (record.id, str(path), "")
+                except Exception as exc:
+                    result = (record.id, "", str(exc))
+                results.append(result)
+                result_by_id[record.id] = result
+            manifest_items = []
+            for item in manifest_snapshots:
+                record = item["record"]
+                if record.id in result_by_id:
+                    _, output, error = result_by_id[record.id]
+                    state = "成功" if output else "失败"
+                    reason = error
+                elif record.id in dict(blocked):
+                    state, reason, output = "待配置", dict(blocked)[record.id], ""
+                elif record.skipped:
+                    state, reason, output = "已跳过", "记录已标记跳过", ""
+                else:
+                    state, reason, output = "已跳过", "已导出或本次重试未选择", record.output
+                manifest_items.append({**item, "status": state, "reason": reason,
+                                       "output": output,
+                                       "pdf_status": "成功" if record.pdf_output else "失败" if record.pdf_error else "未导出",
+                                       "pdf_output": record.pdf_output})
+            try:
+                manifest = str(build_batch_manifest(manifest_items, Path(directory)))
+            except Exception as exc:
+                manifest = f"清单生成失败：{exc}"
+            return results, manifest, cancelled
+        def complete(result):
+            results, manifest, cancelled = result
+            by_id = {record.id: record for record in self.records}
+            for id_, output, error in results:
+                by_id[id_].output, by_id[id_].error = output, error
+            successful = sum(bool(output) for _, output, _ in results)
+            failed = len(results) - successful
+            self.refresh_records()
+            manifest_text = f"；批次清单：{manifest}" if not manifest.startswith("清单生成失败：") else f"；{manifest}"
+            tail = f"；已取消 {cancelled} 条未处理" if cancelled else ""
+            self.status.set(f"导出成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}。输出：{directory}{manifest_text}")
+            details = {}
+            for _, _, error in results:
+                if error:
+                    details[error] = details.get(error, 0) + 1
+            details.update({reason: details.get(reason, 0) + sum(item_reason == reason for _, item_reason in blocked)
+                            for reason in dict.fromkeys(reason for _, reason in blocked)})
+            causes = "\n".join(f"{reason}（{count} 条）" for reason, count in list(details.items())[:5])
+            message = self.status.get()
+            if causes:
+                message += "\n\n主要原因：\n" + causes
+            message += "\n\n修正后可使用“导出选中”或重试失败项。"
+            show_info("导出结果", message, parent=self)
+        self.run_job(work, complete)
+
+    def save_session(self):
+        if not self.editable():
+            return
+        path = filedialog.asksaveasfilename(parent=self, title="保存本机工作进度（包含业务资料，请保存在公司授权目录）", defaultextension=".json", filetypes=[("工作进度", "*.json")])
+        if path:
+            try:
+                save_json(Path(path), {"version": 1, "pages": [p.to_dict() for p in self.pages],
+                                      "records": [record_dict(r) for r in self.records], "common": self.common,
+                                      "templates": [str(p) for p in self.template_paths], "imported": sorted(self.imported)})
+                self.session_path = Path(path)
+                self.status.set("工作进度已保存，人工修正与原始值分别保留。")
+            except Exception as exc:
+                show_error("保存失败", str(exc), parent=self)
+
+    def open_session(self):
+        if not self.editable():
+            return
+        path = filedialog.askopenfilename(parent=self, title="打开工作进度", filetypes=[("工作进度", "*.json")])
+        if not path:
+            return
+        if (self.records or self.pages) and not ask_yes_no("打开进度", "当前未保存的工作内容将被替换。继续？", parent=self):
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            if data.get("version") != 1:
+                raise ValueError("工作进度版本不匹配")
+            pages = [Page.from_dict(item) for item in data.get("pages", [])]
+            records = [record_from_dict(item) for item in data.get("records", [])]
+            # 单个模板文件被移动/删除时不应让整份进度打不开，跳过后逐个提示
+            templates, missing = [], []
+            for item in data.get("templates", []):
+                try:
+                    candidate = Path(item)
+                    templates.append((candidate, load_template(candidate)))
+                except Exception:
+                    missing.append(Path(item).name)
+            self.pages, self.records = pages, records
+            self.common = {**self.common, **data.get("common", {})}
+            self.imported = set(data.get("imported", []))
+            self.template_paths = [item[0] for item in templates]
+            self.templates = [item[1] for item in templates]
+            self.refresh_templates()
+            self.refresh_pages()
+            if missing:
+                self.status.set(f"已恢复进度；{len(missing)} 个模板文件缺失，已跳过")
+                show_warning("部分模板未能加载",
+                             "以下模板文件已被移动或删除，请重新「加载模板配置」：\n" + "\n".join(missing),
+                             parent=self)
+            else:
+                self.status.set("已恢复进度；原资料路径需仍然可访问。")
+        except Exception as exc:
+            show_error("打开失败", str(exc), parent=self)
+
+    def close(self):
+        if self.busy:
+            if not ask_yes_no("仍在处理",
+                              "当前任务尚未完成。现在退出会中断处理：已经写出的文件可能不完整，"
+                              "未处理的记录需要重新导出。\n\n建议等任务结束后再退出。确定现在退出？",
+                              parent=self):
+                return
+        if (self.pages or self.records) and not ask_yes_no("退出", "退出前请保存需要保留的工作进度。现在退出？", parent=self):
+            return
+        self.destroy()
+
+
+def main():
+    enforce_offline()
+    App().mainloop()

@@ -1,0 +1,13 @@
+# 仅测试所需的最小依赖。
+#
+# 刻意不装 paddleocr / paddlepaddle / paddlex（合计 500 MB+）：
+# recognition.py 里这些库是延迟导入的，测试只用到 Page / TextBox / page_record，
+# 不触发实际识别。装全量会让 CI 慢十倍且经常因模型下载失败。
+#
+# 需要跑 OCR 相关功能时，用 requirements.txt 完整安装。
+openpyxl==3.1.5
+pypdfium2==5.15.2
+pillow==11.3.0
+numpy==2.5.5
+pywin32==312
+pytest==8.4.2

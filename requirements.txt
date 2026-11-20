@@ -1,0 +1,8 @@
+paddleocr[doc-parser]==3.3.3
+paddlepaddle==3.2.2
+paddlex==3.3.13
+openpyxl==3.1.5
+pypdfium2==5.15.2
+Pillow==11.3.0
+psutil==7.2.2
+pywin32==312
