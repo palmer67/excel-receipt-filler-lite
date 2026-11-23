@@ -5,43 +5,45 @@ import tkinter as tk
 from tkinter import ttk
 
 
-WINDOW_BG = "#0A0B0D"
-FOOTER_BG = "#0A0B0D"
-PANEL_BG = "#121418"
-PANEL_RAISED = "#16191E"
-HEADER_BG = "#0A0B0D"
-HOVER_BG = "#171A1F"
-SELECT_BG = "#152724"
-INPUT_BG = "#15171B"
-BORDER = "#1C2026"
-BORDER_SOFT = "#262B32"
-DIVIDER = "#15181D"
-TEXT = "#E9EAEC"
-TEXT_STRONG = "#F4F6F8"
-MUTED = "#7D838C"
-WEAK = "#565C64"
-ACCENT = "#5EEAD4"
-ACCENT_PRESSED = "#3FCFB8"
-ACCENT_TEXT = "#04231D"
-ACCENT_DIM = "#2A4A45"
-SUCCESS_TEXT = "#6EE7B7"
-SUCCESS_BG = "#12332B"
-WARNING_TEXT = "#F0B45A"
-WARNING_BG = "#33270F"
-DANGER_TEXT = "#F09595"
-DANGER_BG = "#3A1A1A"
-SCROLLBAR_TRACK = "#0E1013"
-SCROLLBAR_THUMB = "#22262C"
-PROGRESS_TROUGH = "#1C2026"
+# 浅色体系：米白纸感。正文深墨绿灰，主色为深绿，选中用极淡的绿。
+WINDOW_BG = "#FDFCF8"
+FOOTER_BG = "#F5F4EE"
+PANEL_BG = "#FFFFFF"
+PANEL_RAISED = "#F6F6EE"
+HEADER_BG = "#F0F0E9"
+HOVER_BG = "#EAEBE0"
+SELECT_BG = "#E4EEE4"
+INPUT_BG = "#FFFFFF"
+BORDER = "#DCDED5"
+BORDER_SOFT = "#E7E8DF"
+DIVIDER = "#E8E9E0"
+TEXT = "#252925"
+TEXT_STRONG = "#14180F"
+MUTED = "#6A7067"
+WEAK = "#8B9187"
+ACCENT = "#2F5B49"
+ACCENT_PRESSED = "#24483A"
+ACCENT_TEXT = "#FFFFFF"
+ACCENT_DIM = "#C6D9CC"
+SUCCESS_TEXT = "#2E6B47"
+SUCCESS_BG = "#E6F1E7"
+WARNING_TEXT = "#80530E"
+WARNING_BG = "#FAF0D8"
+DANGER_TEXT = "#A13A2C"
+DANGER_BG = "#FBEAE5"
+SCROLLBAR_TRACK = "#F4F3EC"
+SCROLLBAR_THUMB = "#D3D6CB"
+PROGRESS_TROUGH = "#E4E6DC"
 
-HIGHLIGHT_TOP = "#252A31"
-SHADOW_BOTTOM = "#0B0D10"
+# 浅色下顶部高光取纯白（白卡片上不可见），底部暗边用极淡的灰模拟一层薄投影。
+HIGHLIGHT_TOP = "#FFFFFF"
+SHADOW_BOTTOM = "#ECEDE4"
 
 RADIUS_CARD = 12
 RADIUS_CONTROL = 8
 RADIUS_CHIP = 6
 HEIGHT_CONTROL = 32
-ROW_HEIGHT = 36
+ROW_HEIGHT = 38
 GAP = 8
 
 FONT_FAMILY = "Microsoft YaHei UI"
@@ -49,21 +51,24 @@ BODY_FONT = (FONT_FAMILY, 10)
 HEADING_FONT = (FONT_FAMILY, 9)
 TITLE_FONT = (FONT_FAMILY, 12)
 
+# 浅色界面配深色标题栏会割裂，这里统一走系统默认标题栏。
+DARK_TITLEBAR = False
+
 
 def apply_theme(root: tk.Misc) -> ttk.Style:
-    """Apply the shared dark ttk palette and return the configured style."""
+    """Apply the shared light ttk palette and return the configured style."""
     root.configure(background=WINDOW_BG)
     root.option_add("*TCombobox*Listbox.background", PANEL_BG)
     root.option_add("*TCombobox*Listbox.foreground", TEXT)
     root.option_add("*TCombobox*Listbox.selectBackground", SELECT_BG)
-    root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+    root.option_add("*TCombobox*Listbox.selectForeground", TEXT_STRONG)
 
     style = ttk.Style(root)
     style.theme_use("clam")
     style.configure(".", background=WINDOW_BG, foreground=TEXT, font=BODY_FONT)
     style.configure("TFrame", background=WINDOW_BG)
     style.configure("TLabel", background=WINDOW_BG, foreground=TEXT, font=BODY_FONT)
-    style.configure("TButton", background=INPUT_BG, foreground=TEXT, bordercolor=BORDER,
+    style.configure("TButton", background=PANEL_RAISED, foreground=TEXT, bordercolor=BORDER,
                     lightcolor=BORDER, darkcolor=BORDER, relief="flat",
                     padding=(10, 6), font=BODY_FONT)
     style.map("TButton", background=[("active", HOVER_BG), ("pressed", SELECT_BG)],
@@ -73,7 +78,7 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
                     relief="flat", font=(FONT_FAMILY, 10, "bold"), padding=(12, 8))
     style.map("Primary.TButton", background=[("active", ACCENT_PRESSED), ("pressed", ACCENT_PRESSED)],
               foreground=[("active", ACCENT_TEXT), ("pressed", ACCENT_TEXT)])
-    style.configure("Secondary.TButton", background=INPUT_BG, foreground=TEXT,
+    style.configure("Secondary.TButton", background=PANEL_RAISED, foreground=TEXT,
                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
                     relief="flat", padding=(10, 6), font=BODY_FONT)
     style.map("Secondary.TButton", background=[("active", HOVER_BG), ("pressed", SELECT_BG)])
@@ -106,7 +111,7 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
     style.configure("TNotebook", background=WINDOW_BG, borderwidth=0, bordercolor=WINDOW_BG,
                     lightcolor=WINDOW_BG, darkcolor=WINDOW_BG,
                     tabmargins=(0, 0, 0, 0), focuscolor=WINDOW_BG)
-    style.configure("TNotebook.Tab", background=INPUT_BG, foreground=MUTED,
+    style.configure("TNotebook.Tab", background=PANEL_RAISED, foreground=MUTED,
                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
                     padding=(12, 6))
     style.map("TNotebook.Tab", background=[("selected", PANEL_BG), ("active", HOVER_BG)],
@@ -116,11 +121,11 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
                     foreground=TEXT, rowheight=ROW_HEIGHT, borderwidth=0,
                     bordercolor=PANEL_BG, lightcolor=PANEL_BG, darkcolor=PANEL_BG,
                     relief="flat", font=BODY_FONT)
-    style.configure("Treeview.Heading", background=PANEL_BG, foreground=MUTED,
+    style.configure("Treeview.Heading", background=PANEL_RAISED, foreground=MUTED,
                     relief="flat", borderwidth=0, font=HEADING_FONT, padding=(0, 6))
     style.map("Treeview", background=[("selected", SELECT_BG), ("active", HOVER_BG)],
               foreground=[("selected", TEXT_STRONG)])
-    style.map("Treeview.Heading", background=[("active", PANEL_BG)], foreground=[("active", TEXT)])
+    style.map("Treeview.Heading", background=[("active", PANEL_RAISED)], foreground=[("active", TEXT)])
     style.layout("Treeview.Heading", [
         ("Treeheading.cell", {"sticky": "nswe"}),
         ("Treeheading.padding", {"sticky": "nswe", "children": [
@@ -131,7 +136,7 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
     style.configure("TScrollbar", background=SCROLLBAR_THUMB, troughcolor=SCROLLBAR_TRACK,
                     bordercolor=SCROLLBAR_TRACK, lightcolor=SCROLLBAR_TRACK,
                     darkcolor=SCROLLBAR_TRACK, arrowcolor=MUTED, width=10)
-    style.map("TScrollbar", background=[("active", "#2E333A"), ("pressed", "#3A4049")])
+    style.map("TScrollbar", background=[("active", "#C3C6BA"), ("pressed", "#B3B7AA")])
     style.configure("Horizontal.TScrollbar", background=SCROLLBAR_THUMB, troughcolor=SCROLLBAR_TRACK,
                     bordercolor=SCROLLBAR_TRACK, lightcolor=SCROLLBAR_TRACK,
                     darkcolor=SCROLLBAR_TRACK, arrowcolor=MUTED)
@@ -146,7 +151,12 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
 
 
 def apply_dark_titlebar(window: tk.Misc) -> None:
-    """Best-effort Windows dark title bar; silently keeps the system default on failure."""
+    """Best-effort Windows dark title bar; silently keeps the system default on failure.
+
+    浅色界面下由 DARK_TITLEBAR 关闭，直接使用系统默认标题栏。
+    """
+    if not DARK_TITLEBAR:
+        return
     try:
         if window.tk.call("tk", "windowingsystem") != "win32":
             return

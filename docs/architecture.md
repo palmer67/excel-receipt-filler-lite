@@ -15,7 +15,8 @@
 | `pdf_export.py` | WPS 表格 COM 转 PDF |
 | `batch_manifest.py` | 批次清单（来源行号、模板哈希、失败原因、金额合计） |
 | `editors.py` | 模板校正窗口 |
-| `theme.py` / `ui_kit.py` | 深色主题与自绘控件 |
+| `theme.py` / `ui_kit.py` | 浅色主题 token 与自绘控件（按钮、菜单、下拉框） |
+| `record_table.py` | 自绘明细表：固定表头、可滚动行区、行内核对区 |
 | `runtime.py` | 离线运行、模型路径、用户目录、设置持久化 |
 
 ## 一次导出的数据流

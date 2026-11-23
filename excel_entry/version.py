@@ -8,7 +8,7 @@ from .runtime import resource_root
 try:
     from . import __version__
 except ImportError:
-    __version__ = "1.0.2"
+    __version__ = "1.0.5"
 
 
 def build_metadata():

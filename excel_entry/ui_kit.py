@@ -10,17 +10,19 @@ ttk.Treeview and native Entry underneath keep working unchanged.
 """
 from __future__ import annotations
 
+import time
 import tkinter as tk
 from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
 
-from .theme import (ACCENT, ACCENT_PRESSED, ACCENT_TEXT, BORDER, DANGER_BG, DANGER_TEXT, FONT_FAMILY,
-                    HIGHLIGHT_TOP, HOVER_BG, INPUT_BG, MUTED, PANEL_BG, RADIUS_CHIP, RADIUS_CONTROL,
-                    SELECT_BG, SHADOW_BOTTOM, TEXT, TEXT_STRONG, WARNING_BG, WARNING_TEXT, WINDOW_BG)
+from .theme import (ACCENT, ACCENT_PRESSED, ACCENT_TEXT, BORDER, DANGER_BG, DANGER_TEXT, DIVIDER,
+                    FONT_FAMILY, HIGHLIGHT_TOP, HOVER_BG, INPUT_BG, MUTED, PANEL_BG, PANEL_RAISED,
+                    RADIUS_CHIP, RADIUS_CONTROL, SELECT_BG, SHADOW_BOTTOM, TEXT, TEXT_STRONG,
+                    WARNING_BG, WARNING_TEXT, WEAK, WINDOW_BG)
 
-BORDER_SOFT = "#262B32"
-CARD_DIVIDER = "#1C2026"
+BORDER_SOFT = "#E7E8DF"
+CARD_DIVIDER = "#E5E7DC"
 
 SAMPLE = 4
 CACHE_LIMIT = 160
@@ -288,11 +290,11 @@ class Panel(_Rounded):
 
 
 BUTTON_STYLES = {
-    "primary": (ACCENT, ACCENT_TEXT, ACCENT_PRESSED, "#35B9A4", None, ACCENT_TEXT, "bold"),
-    "secondary": (None, "#B7BDC5", "#1D2127", "#22272E", "#2A2F37", TEXT_STRONG, "normal"),
-    "quiet": (None, "#9AA1A9", "#1A1E23", "#1F242A", None, TEXT_STRONG, "normal"),
-    "danger": (DANGER_BG, DANGER_TEXT, "#46201F", "#4E2523", None, DANGER_TEXT, "bold"),
-    "warning": (WARNING_BG, WARNING_TEXT, "#3F300F", "#473612", None, WARNING_TEXT, "bold"),
+    "primary": (ACCENT, ACCENT_TEXT, ACCENT_PRESSED, "#1B3A2D", None, ACCENT_TEXT, "bold"),
+    "secondary": (None, "#3C423A", HOVER_BG, "#E7E8DE", BORDER, TEXT_STRONG, "normal"),
+    "quiet": (None, MUTED, HOVER_BG, "#E7E8DE", None, TEXT_STRONG, "normal"),
+    "danger": (DANGER_BG, DANGER_TEXT, "#F6DAD3", "#F0CCC4", None, DANGER_TEXT, "bold"),
+    "warning": (WARNING_BG, WARNING_TEXT, "#F4E6C4", "#EEDAC0", None, WARNING_TEXT, "bold"),
 }
 
 
@@ -397,7 +399,7 @@ class Button(_Rounded):
 class Chip(tk.Canvas):
     """Small rounded counter badge bound to a StringVar."""
 
-    def __init__(self, parent, variable, bg=PANEL_BG, fg=MUTED, fill="#1D2127", radius=RADIUS_CHIP,
+    def __init__(self, parent, variable, bg=PANEL_BG, fg=MUTED, fill="#F0F0E7", radius=RADIUS_CHIP,
                  font_size=9):
         self._font = tkfont.Font(family=FONT_FAMILY, size=font_size)
         self._var, self._fg, self._fill, self._radius, self._bg = variable, fg, fill, radius, bg
@@ -466,3 +468,228 @@ class TabBar(tk.Frame):
             else:
                 item.pack_forget()
         self._current = page
+
+
+# --------------------------------------------------------------------------- menu
+
+def menu_item(label, command=None, checked=False, enabled=True):
+    return {"type": "item", "label": label, "command": command,
+            "checked": checked, "enabled": enabled}
+
+
+def menu_group(label):
+    return {"type": "group", "label": label}
+
+
+def menu_sep():
+    return {"type": "sep"}
+
+
+class MenuPopup:
+    """Drawn menu that hangs off the button which opened it.
+
+    tk.Menu is the last widget still painted by Windows itself: system font,
+    inset grey border, its own highlight bar, and it opens at the mouse pointer
+    instead of under the button. This class draws the same list with the app's
+    tokens, always anchors it to the trigger button, and closes on the usual
+    outside click / Escape.
+    """
+
+    ITEM_H = 30
+    GROUP_H = 26
+    SEP_H = 9
+    PAD_TOP = 6
+    PAD_BOTTOM = 6
+    MIN_W = 172
+
+    _active = None
+    # (锚点, 时间戳)：刚被「点外部」关掉的菜单，同一次点击不要再打开一遍
+    _last_dismissed = (None, 0.0)
+
+    @classmethod
+    def toggle(cls, anchor, items, **kwargs):
+        """同一个按钮再点一次只收起；点另一个按钮才关掉旧的换新的。"""
+        active = cls._active
+        if active is not None:
+            same_anchor = active._anchor is anchor
+            active.close()
+            if same_anchor:
+                return None
+        else:
+            closed_anchor, closed_at = cls._last_dismissed
+            if closed_anchor is anchor and time.monotonic() - closed_at < 0.4:
+                return None
+        return cls(anchor, items, **kwargs)
+
+    def __init__(self, anchor, items, align="right", offset=4, min_width=0):
+        # 同一时间只允许一个菜单：连点按钮或菜单项里再开菜单时先收掉上一个
+        if MenuPopup._active is not None:
+            MenuPopup._active.close()
+        self._anchor = anchor
+        self._items = items
+        self._align = align
+        self._offset = offset
+        self._min_width = min_width
+        self._closed = False
+        self._font = tkfont.Font(family=FONT_FAMILY, size=10)
+        self._small = tkfont.Font(family=FONT_FAMILY, size=9)
+        self._width = self._measure()
+        self._height = self._measure_height()
+
+        self._window = tk.Toplevel(anchor)
+        self._window.wm_overrideredirect(True)
+        self._window.configure(bg=BORDER_SOFT)
+        self._window.attributes("-topmost", True)
+        body = tk.Frame(self._window, bg=PANEL_RAISED)
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+        self._build(body)
+        self._place()
+        self._bind()
+        MenuPopup._active = self
+
+    # ---------- 尺寸 ----------
+
+    def _measure(self):
+        widest = 0
+        for item in self._items:
+            if item["type"] == "item":
+                widest = max(widest, self._font.measure(item["label"]) + 52)
+            elif item["type"] == "group":
+                widest = max(widest, self._small.measure(item["label"]) + 28)
+        return max(self.MIN_W, self._min_width, widest)
+
+    def _measure_height(self):
+        # 多留 3px：Toplevel 的 1px 描边会把可用高度吃掉，最后一项否则会被裁掉半行
+        total = self.PAD_TOP + self.PAD_BOTTOM + 3
+        for item in self._items:
+            total += {"item": self.ITEM_H, "group": self.GROUP_H,
+                      "sep": self.SEP_H}[item["type"]]
+        return total
+
+    # ---------- 构建 ----------
+
+    def _build(self, body):
+        # 上下各留一段空白：高度改由实际排版决定，所以 padding 必须真的占位
+        tk.Frame(body, bg=PANEL_RAISED, height=self.PAD_TOP).pack(fill="x")
+        for item in self._items:
+            kind = item["type"]
+            if kind == "sep":
+                line = tk.Frame(body, bg=DIVIDER, height=1)
+                line.pack(fill="x", padx=10, pady=(self.SEP_H - 1) // 2)
+            elif kind == "group":
+                tk.Label(body, text=item["label"], bg=PANEL_RAISED, fg=WEAK,
+                         font=self._small, anchor="w").pack(
+                    fill="x", padx=14, pady=(4, 1), ipady=2)
+            else:
+                self._add_item(body, item)
+        tk.Frame(body, bg=PANEL_RAISED, height=self.PAD_BOTTOM).pack(fill="x")
+
+    def _add_item(self, body, item):
+        row = tk.Canvas(body, width=self._width - 2, height=self.ITEM_H,
+                        bg=PANEL_RAISED, highlightthickness=0, bd=0)
+        row.pack(fill="x", padx=0, pady=0)
+        row._photo = None
+        state = {"hover": False}
+
+        def paint():
+            row.delete("all")
+            row._photo = None
+            if state["hover"] and item["enabled"]:
+                row._photo = rounded_photo(self._width - 12, self.ITEM_H - 2, 6,
+                                           HOVER_BG, None, PANEL_RAISED)
+                row.create_image(6, 1, image=row._photo, anchor="nw")
+            fg = (TEXT_STRONG if state["hover"] else TEXT) if item["enabled"] else WEAK
+            if item["checked"]:
+                row.create_text(20, self.ITEM_H / 2, text="✓", fill=ACCENT if item["enabled"] else WEAK,
+                                font=self._font)
+            row.create_text(38, self.ITEM_H / 2, text=item["label"], fill=fg,
+                            font=self._font, anchor="w")
+
+        def enter(_event):
+            if not item["enabled"]:
+                return
+            state["hover"] = True
+            row.configure(cursor="hand2")
+            paint()
+
+        def leave(_event):
+            state["hover"] = False
+            paint()
+
+        def click(_event):
+            if item["enabled"] and item["command"]:
+                self.close()
+                item["command"]()
+
+        row.bind("<Enter>", enter)
+        row.bind("<Leave>", leave)
+        row.bind("<ButtonRelease-1>", click)
+        paint()
+
+    # ---------- 位置与关闭 ----------
+
+    def _place(self):
+        self._window.update_idletasks()
+        # 高度以实际排版结果为准：分组标题的行高随字体伸缩，估算值会差几像素，
+        # 差的那几像素刚好裁掉最后一项
+        body = self._window.winfo_children()[0]
+        self._height = body.winfo_reqheight() + 2
+        anchor = self._anchor
+        if self._align == "right":
+            x = anchor.winfo_rootx() + anchor.winfo_width() - self._width
+        else:
+            x = anchor.winfo_rootx()
+        y = anchor.winfo_rooty() + anchor.winfo_height() + self._offset
+        screen_w = self._window.winfo_screenwidth()
+        screen_h = self._window.winfo_screenheight()
+        x = max(8, min(x, screen_w - self._width - 8))
+        if y + self._height > screen_h - 8:
+            y = anchor.winfo_rooty() - self._height - self._offset
+        self._window.geometry(f"{self._width}x{self._height}+{x}+{y}")
+
+    def _bind(self):
+        self._window.bind("<Escape>", lambda _event: self.close())
+        self._window.bind("<Button-1>", self._on_click)
+        try:
+            self._window.grab_set()
+            self._window.focus_force()
+        except tk.TclError:
+            pass
+        # 立即绑 FocusOut 会被 focus_force 自身触发一次，延后一拍
+        self._window.after(150, self._arm_focus_out)
+
+    def _arm_focus_out(self):
+        if not self._closed:
+            self._window.bind("<FocusOut>", lambda _event: self.close())
+
+    def _on_click(self, event):
+        if self._closed:
+            return
+        left = self._window.winfo_rootx()
+        top = self._window.winfo_rooty()
+        if not (left <= event.x_root < left + self._width
+                and top <= event.y_root < top + self._height):
+            self.close(from_outside=True)
+
+    def close(self, from_outside=False):
+        if self._closed:
+            return
+        self._closed = True
+        if from_outside:
+            MenuPopup._last_dismissed = (self._anchor, time.monotonic())
+        if MenuPopup._active is self:
+            MenuPopup._active = None
+        try:
+            self._window.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self._window.destroy()
+        except tk.TclError:
+            pass
+        try:
+            # 焦点还给主窗口而不是按钮本身：落在按钮上会画出一道焦点线，
+            # 看起来像按钮被选中了，鼠标操作后尤其突兀
+            self._anchor.winfo_toplevel().focus_set()
+        except tk.TclError:
+            pass
