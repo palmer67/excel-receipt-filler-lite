@@ -14,7 +14,7 @@
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-113%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-114%20passed-brightgreen">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
 
@@ -164,7 +164,7 @@ excel_entry/          主程序
   ui_kit.py           自绘控件：按钮、菜单、下拉框
   record_table.py     自绘明细表与行内核对区
   runtime.py          离线运行、路径解析、OCR 能力判断
-tests/                113 项自动化测试
+tests/                114 项自动化测试
 tools/                模板生成脚本（医保/生育、养老/工伤）与开发辅助脚本
 templates/            内置汇入/汇出模板与医保/生育/养老/工伤四套明细模板
 examples/demo/        虚构公司的示例模板与数据

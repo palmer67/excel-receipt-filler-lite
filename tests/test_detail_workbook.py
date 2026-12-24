@@ -468,134 +468,29 @@ def test_social_workbook_empty_first_fields_when_meta_blank(tmp_path):
     book.close()
 
 
-def social_config(name="养老缴费明细"):
-    return load_template(ROOT / "templates" / f"{name}.json")
-
-
-def social_rows(count):
-    rows = []
-    for i in range(1, count + 1):
-        rows.append({
-            "序号": str(i), "居民身份证号码": "35050019900101001X", "姓名": f"测试{i}",
-            "本期正常实缴月数": "1", "本期正常缴费基数": "4000", "险种类型": "企业职工基本养老保险",
-            "本期单位缴费金额": "10", "本期个人缴费金额": "5", "本期补缴月数": "0",
-            "本期补缴基数": "0", "本期政策性月数": "0", "本期政策性基数": "0",
-            "本期缴费月数合计": "1", "本期缴费基数合计": "4000",
-        })
-    return rows
-
-
-SOCIAL_META = {
-    "单位名称": "合成公司", "社保编码": "202101062439", "经办日期": "2026年06月03日",
-    "文件检验码": "ABC123", "缴费期间": "2026年05月至2026年05月",
-    "险种类型": "企业养老[√]工伤保险[ ]",
-}
-
-
-def test_social_pension_and_injury_presets_are_independent():
-    pension, pension_book = social_config("养老缴费明细")
-    injury, injury_book = social_config("工伤缴费明细")
-    assert pension_book.name == "养老缴费明细.xlsx" and injury_book.name == "工伤缴费明细.xlsx"
-    assert pension_book.read_bytes() == injury_book.read_bytes()
-    assert pension_book.is_file() and injury_book.is_file()
-    for config in (pension, injury):
-        assert config["detail"]["rows_per_page"] == 14
-        assert config["detail"]["start_row"] == 11 and config["detail"]["total_row"] == 25
-        assert config["detail"]["trailing_rows"] == 2
-        assert list(config["detail"]["columns"]) == list("ABCDEFGHIJKLMN")
-        assert set(config["first_fields"]) == {"文件检验码", "缴费期间"}
-        assert set(config["tail_fields"]) == {"缴费单位负责人", "经办人", "缴费单位"}
-        assert config["import_defaults"] == {"header_row": 6, "first_row": 8}
-        assert config["meta_aliases"] == {"缴费单位负责人": "单位名称", "经办人": "单位名称", "缴费单位": "单位名称"}
-    assert pension["meta"]["险种类型"] == "企业养老[√]工伤保险[ ]"
-    assert injury["meta"]["险种类型"] == "企业养老[ ]工伤保险[√]"
-    assert pension["mappings"]["本期个人缴费金额"] == "列8"
-    assert injury["mappings"]["本期个人缴费金额"] == "列9"
-    assert pension["mappings"]["姓名"] == injury["mappings"]["姓名"] == "姓名"
-    assert pension["mappings"]["本期正常实缴月数"] == "本期正常\n实缴月数"
-
-
-def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
-    config, template_path = social_config()
-    assert config.get("mappings_confirmed")
-
-    # 24 人 → 2 页：首页 14 行（中间页），续页 10 行（尾页）
-    destination = tmp_path / "养老24.xlsx"
-    summary = detail_workbook.build_detail_workbook(
-        social_rows(24), config, template_path, destination, SOCIAL_META)
-    assert summary["pages"] == 2 and summary["rows"] == 24
-    assert summary["amount"] == "240.00"
-    assert summary["totals"]["本期单位缴费金额"] == "240.00"
-    book = load_workbook(destination)
-    assert book.sheetnames == ["第1页", "第2页"]
-    first, last = book["第1页"], book["第2页"]
-
-    # 仅首页字段：标题（期间 + suffix）与文件检验码（prefix）
-    assert first["A2"].value == "2026年05月至2026年05月社会保险缴费明细表"
-    assert first["A3"].value == "文件检验码：ABC123"
-    # 公共字段：首页与续页同一坐标
-    assert first["A7"].value == "社保编码：202101062439"
-    assert first["K7"].value == " 经办日期：2026年06月03日"
-    assert first["A8"].value == "单位名称：合成公司"
-    assert first["K8"].value == " 险种类型：企业养老[√]工伤保险[ ]"
-    # 中间页删除合计行与两行签名（trailing_rows=2）
-    assert first["A11"].value == "1" and first["A24"].value == "14"
-    assert "合计" not in {cell.value for row in first.iter_rows() for cell in row}
-    assert first["A26"].value is None and first["A27"].value is None
-    assert first.print_area.split("!")[-1].replace("$", "") == "A1:N24"
-
-    # 尾页（续页）：不再写标题 / 检验码
-    assert last["A2"].value is None and last["A3"].value is None
-    assert last["K6"].value == " 经办机构(签章)："
-    assert last["A8"].value == "单位名称：合成公司"
-    assert last["K8"].value == " 险种类型：企业养老[√]工伤保险[ ]"
-    assert last["A11"].value == "15" and last["C11"].value == "测试15"
-    assert last["A20"].value == "24"
-    # 未用 4 行明细删除后：合计行 25→21，签名 26/27→22/23
-    assert last["B21"].value == "合计"
-    assert float(last["G21"].value) == 240.0 and float(last["H21"].value) == 120.0
-    assert float(last["N21"].value) == 96000.0 and float(last["M21"].value) == 24.0
-    # 尾页字段：meta_aliases 把「单位名称」复制到三个签名格
-    assert last["A22"].value == "缴费单位负责人：合成公司"
-    assert last["J22"].value == "经办人：合成公司"
-    assert last["A23"].value == "缴费单位：合成公司"
-    assert last.print_area.split("!")[-1].replace("$", "") == "A1:N23"
-    # 页脚：页码由工作表页脚自动生成
-    for ws in (first, last):
-        assert "&P" in (ws.oddFooter.center.text or "") and "&N" in (ws.oddFooter.center.text or "")
-    book.close()
-
-
-def test_social_workbook_single_page_keeps_total_and_signatures(tmp_path):
-    config, template_path = social_config("工伤缴费明细")
-    destination = tmp_path / "工伤5.xlsx"
-    summary = detail_workbook.build_detail_workbook(
-        social_rows(5), config, template_path, destination,
-        {**SOCIAL_META, "险种类型": "企业养老[ ]工伤保险[√]"})
-    assert summary["pages"] == 1 and summary["rows"] == 5
-    book = load_workbook(destination)
-    sheet = book["第1页"]
-    assert sheet["A2"].value == "2026年05月至2026年05月社会保险缴费明细表"
-    assert sheet["K8"].value == " 险种类型：企业养老[ ]工伤保险[√]"
-    assert sheet["A11"].value == "1" and sheet["A15"].value == "5"
-    assert sheet["B16"].value == "合计" and float(sheet["G16"].value) == 50.0
-    assert sheet["A17"].value == "缴费单位负责人：合成公司"
-    assert sheet["A18"].value == "缴费单位：合成公司"
-    assert sheet.print_area.split("!")[-1].replace("$", "") == "A1:N18"
-    book.close()
-
-
-def test_social_workbook_empty_first_fields_when_meta_blank(tmp_path):
-    config, template_path = social_config()
-    destination = tmp_path / "养老2.xlsx"
-    detail_workbook.build_detail_workbook(
-        social_rows(2), config, template_path, destination,
-        {"单位名称": "合成公司"})
-    book = load_workbook(destination)
-    first = book["第1页"]
-    # 未填期间时标题只剩 suffix；未填检验码时只剩 prefix；险种类型取模板 meta 默认
-    assert first["A2"].value == "社会保险缴费明细表"
-    assert first["A3"].value == "文件检验码："
-    assert first["K8"].value == " 险种类型：企业养老[√]工伤保险[ ]"
-    assert first["A8"].value == "单位名称：合成公司"
-    book.close()
+def test_social_template_header_rows_and_borders_avoid_wps_clipping_and_heavy_lines():
+    """首页行高需让 10pt 三行与 16pt 标题完整落在行裁剪区内；边框用 hair 贴近官方 0.5pt 细线。"""
+    for name in ("养老缴费明细", "工伤缴费明细"):
+        _, template_path = social_config(name)
+        book = load_workbook(template_path)
+        first = book["首页"]
+        heights = {r: first.row_dimensions[r].height for r in range(1, 9)}
+        # 行 3–5 承载 10pt 三行（文件检验码 / 真伪提示 / 校验网址），行高需 ≥12.1pt 才不被裁剪
+        assert all(heights[r] >= 12.1 for r in (3, 4, 5)), name
+        # 标题底对齐行 2 底部：行 1 + 行 2 保持 67.5pt，标题垂直位置不变
+        assert heights[1] + heights[2] == pytest.approx(67.5)
+        # 行 1–8 合计保持 162.75pt，表格顶线位置不变
+        assert sum(heights.values()) == pytest.approx(162.75)
+        # 行 6/7 吸收行 3–5 的增量后仍容纳 11pt 标签
+        assert heights[6] >= 13.5 and heights[7] >= 13.5
+        # 明细与合计行的边框为 hair（WPS 导出约 0.5pt 发丝线，thin 会导出约 0.96pt 粗线）
+        for coord in ("A11", "N11", "A25", "N25"):
+            cell = first[coord]
+            for edge in ("left", "right", "top", "bottom"):
+                assert getattr(cell.border, edge).style == "hair", (name, coord, edge)
+        # 表头合并区外框同样是 hair
+        for edge in ("left", "top"):
+            assert getattr(first["A9"].border, edge).style == "hair"
+        nxt = book["续页"]
+        assert nxt["A11"].border.left.style == "hair"
+        book.close()
