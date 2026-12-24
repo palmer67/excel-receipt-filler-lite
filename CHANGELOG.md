@@ -2,6 +2,27 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-12-24
+
+新增明细表模板类型：多条数据整批套进一份多页明细表（如医保、生育缴费明细），不再一条数据出一个文件。
+
+### 新增
+
+- 明细模板版式改为真实可编辑的 xlsx 工作簿（首页 / 续页两张工作表）+ JSON 的 `workbook`、`fields`、`detail` 配置，版式调整直接在 Excel/WPS 里改模板即可生效
+- 整批填充引擎 `detail_workbook.py`：按每页行数自动切分并克隆续页，逐页写入「第N页/共M页」，尾页生成合计行并按全部明细重算，自动跳过源表合计行
+- 字段对应新增明细列映射（按模板 `detail.columns` 列出各列来源列），支持同一批数据切换医疗 / 生育等不同明细模板
+- 一张明细模板导出为一份工作簿（含多个分页工作表），可选转 PDF；批次清单记录产出文件、明细行数、合计金额与 PDF 状态
+- 内置医保缴费明细模板与生成脚本 `tools/build_detail_template.py`
+
+### 变更
+
+- PDF 导出优先调用 WPS 表格，未安装时回退 Microsoft Excel；PDF 转换失败时保留 xlsx 并单独报告 PDF 失败原因
+- 明细表导出结果与回单导出结果分列报告状态，多个明细模板按模板分组分别导出
+
+### 移除
+
+- 旧的按 JSON 坐标绘制版式的 PyMuPDF 明细引擎（`detail_export.py` 及其 `layout` 配置）
+
 ## [未发布]
 
 - 本仓库为**精简版**：`build.ps1 -Lite` 打包，不含 OCR 运行时与模型，产物 89 MB
