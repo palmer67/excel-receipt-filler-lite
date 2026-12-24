@@ -172,6 +172,41 @@ def missing_template_mappings(config, required, mappings):
     return missing_required_mappings(required, mappings)
 
 
+def count_unexported_records(records, auto_skipped_ids=()):
+    """清空批次前提示用：没有产出文件、且不是主动/自动跳过的记录。"""
+    skipped = set(auto_skipped_ids)
+    return sum(1 for record in records
+               if not record.output and not record.skipped and record.id not in skipped)
+
+
+def clear_batch_message(record_count, unexported_count):
+    lines = [f"将清空当前批次的 {record_count} 条记录，批次标题与汇总回到初始状态。"]
+    if unexported_count:
+        lines.append(f"其中 {unexported_count} 条尚未导出，清空后无法恢复。")
+    lines.append("已导入过的客户 Excel 需要重新导入；模板、本方信息与提取页不受影响。")
+    return "\n".join(lines)
+
+
+def imported_batch_status(imported_count, total_count):
+    """导入完成提示：明确本次是追加，并给出追加后的批次总数。"""
+    return f"导入 {imported_count} 条记录（已追加到当前批次，共 {total_count} 条）"
+
+
+def imported_batch_hint(existing_count, same_file=False):
+    lines = []
+    if existing_count:
+        lines.append(f"当前批次已有 {existing_count} 条记录：本次导入会追加到现有记录之后，不会替换。"
+                     "如需重来，请先用「更多… → 清空当前批次」。")
+    if same_file:
+        lines.append("该文件此前已导入过；更换数据范围再次导入会追加记录，可能产生重复。")
+    return "\n".join(lines)
+
+
+def keep_page_imports(imported):
+    """清空记录批次时只释放 Excel 导入标记（含“|”），保留提取页按文件去重。"""
+    return {key for key in imported if "|" not in key}
+
+
 def detail_mapping_config(config, mappings, required):
     """明细模板保存字段对应：只改 mappings / required，detail/fields 等版式配置原样保留。"""
     updated = deepcopy(config)
@@ -462,6 +497,7 @@ class App(tk.Tk):
         MenuPopup.toggle(self.more_button, [
             menu_group("本批数据"),
             menu_item("导入客户 Excel…", self.import_excel),
+            menu_item("清空当前批次…", self.clear_batch, enabled=bool(self.records)),
             menu_item("字段对应…", self.mapping),
             menu_item("本方信息…", self.edit_common),
             menu_sep(),
@@ -506,6 +542,35 @@ class App(tk.Tk):
         self.template_index = index
         self.status.set(f"输出模板已切换为：{self.templates[index][0]['name']}")
         self.refresh_records()
+
+    def unexported_record_count(self):
+        auto_skipped = set()
+        for record in self.records:
+            config = self.config_for(record)
+            if detail_total_record(record, config[0] if config else None, self.common):
+                auto_skipped.add(record.id)
+        return count_unexported_records(self.records, auto_skipped)
+
+    def clear_batch(self):
+        """清空当前批次记录，回到空状态；模板、本方信息与提取页保持不变。"""
+        if not self.editable() or not self.records:
+            return
+        message = clear_batch_message(len(self.records), self.unexported_record_count())
+        if not ask_yes_no("清空当前批次", message, parent=self, confirm_text="清空"):
+            return
+        self.reset_batch()
+
+    def reset_batch(self):
+        self.records.clear()
+        self.imported = keep_page_imports(self.imported)
+        self.session_path = None
+        self.pending_only = False
+        self.filter_button.set_text("只看待核对")
+        editor = self.dialogs.get("record_edit")
+        if editor is not None and editor.winfo_exists():
+            editor.destroy()
+        self.refresh_records()
+        self.status.set("已清空当前批次，可重新导入客户 Excel。")
 
     def toggle_pending_filter(self):
         """只看待核对 / 查看全部；只影响屏幕显示，不改数据。"""
@@ -764,6 +829,11 @@ class App(tk.Tk):
         duplicate_hint = tk.StringVar()
         ttk.Label(dialog, textvariable=duplicate_hint, foreground=WARNING_TEXT,
                   wraplength=1100, justify="left").pack(anchor="w", padx=14)
+        append_hint = tk.StringVar(value=imported_batch_hint(len(self.records)))
+        append_hint_label = tk.Label(dialog, textvariable=append_hint, bg=WINDOW_BG, fg=MUTED,
+                                     wraplength=1140, justify="left", anchor="w")
+        if append_hint.get():
+            append_hint_label.pack(anchor="w", padx=14)
         header, start, end = tk.StringVar(value="1"), tk.StringVar(value="2"), tk.StringVar()
         summary = tk.StringVar()
         def refresh_preview(*args):
@@ -793,6 +863,16 @@ class App(tk.Tk):
         combo.bind("<<ComboboxSelected>>", update_preview)
         def update_summary(*args):
             refresh_preview()
+            try:
+                same_file = any(key.startswith(f"{path}|") for key in self.imported)
+                hint = imported_batch_hint(len(self.records), same_file)
+                append_hint.set(hint)
+                if hint and not append_hint_label.winfo_manager():
+                    append_hint_label.pack(anchor="w", padx=14)
+                elif not hint and append_hint_label.winfo_manager():
+                    append_hint_label.pack_forget()
+            except Exception:
+                pass
             info = metadata[selected_sheet.get()]
             try:
                 first, last = int(start.get()), int(end.get())
@@ -841,10 +921,11 @@ class App(tk.Tk):
                 index = self.current_template()
                 confirmed = bool(index is not None
                                  and self.templates[index][0].get("mappings_confirmed"))
+                base = imported_batch_status(len(records), len(self.records))
                 if confirmed:
-                    self.status.set(f"导入 {len(records)} 条记录，字段对应已就绪，可直接批量导出。")
+                    self.status.set(f"{base}，字段对应已就绪，可直接批量导出。")
                 else:
-                    self.status.set(f"导入 {len(records)} 条记录。请先点击“字段对应”，再逐条核对业务冲突。")
+                    self.status.set(f"{base}。请先点击“字段对应”，再逐条核对业务冲突。")
             def work(progress):
                 progress("正在读取工作簿…")
                 return read_excel(path, *params, progress=progress)

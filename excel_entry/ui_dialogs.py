@@ -100,7 +100,7 @@ def show_warning(title: str, message: str, parent=None):
     return _message(title, message, parent, "warning")
 
 
-def ask_yes_no(title: str, message: str, parent=None) -> bool:
+def ask_yes_no(title: str, message: str, parent=None, confirm_text: str = "继续") -> bool:
     window, outer, body = _base(title, parent)
     tk.Label(body, text=message, bg=DIALOG_BG, fg=DIALOG_TEXT,
              justify="left", anchor="w", wraplength=420,
@@ -108,7 +108,7 @@ def ask_yes_no(title: str, message: str, parent=None) -> bool:
     actions = _actions(body)
     Button(actions, text="取消", command=lambda: _finish(window, False), kind="secondary",
            bg=DIALOG_BG, height=30).pack(side="right", padx=(8, 0))
-    Button(actions, text="继续", command=lambda: _finish(window, True), kind="primary",
+    Button(actions, text=confirm_text, command=lambda: _finish(window, True), kind="primary",
            bg=DIALOG_BG, height=30).pack(side="right")
     window.bind("<Return>", lambda event: _finish(window, True))
     window.bind("<Escape>", lambda event: _finish(window, False))

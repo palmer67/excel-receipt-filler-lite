@@ -1110,6 +1110,79 @@ def test_build_label_reports_lite_edition(tmp_path, monkeypatch):
     assert version.build_label() == "精简版"
 
 
+def test_clear_batch_helpers_report_unexported_and_keep_page_imports():
+    from excel_entry.app import (clear_batch_message, count_unexported_records,
+                                 imported_batch_status, keep_page_imports)
+
+    exported = sample_record()
+    exported.output = "out/001.xlsx"
+    skipped = sample_record()
+    skipped.skipped = True
+    failed = sample_record()
+    failed.error = "写入失败"
+    pending = sample_record()
+    auto_total = sample_record()
+    records = [exported, skipped, failed, pending, auto_total]
+
+    # 导出的、主动跳过的、明细合计自动跳过的都不算未导出；失败与待处理算
+    assert count_unexported_records(records) == 3
+    assert count_unexported_records(records, {auto_total.id}) == 2
+
+    message = clear_batch_message(len(records), 2)
+    assert "5 条记录" in message and "2 条尚未导出" in message
+    assert "重新导入" in message
+    without_unexported = clear_batch_message(3, 0)
+    assert "尚未导出" not in without_unexported
+
+    status = imported_batch_status(29, 58)
+    assert "追加" in status and "29" in status and "58" in status
+
+    imported = {"C:/data/医保.xlsx|('Sheet1', 1, 2, 30)", "C:/资料/回单.pdf"}
+    assert keep_page_imports(imported) == {"C:/资料/回单.pdf"}
+
+
+def test_reset_batch_clears_records_imported_and_pending_filter():
+    from types import SimpleNamespace
+    from excel_entry.app import App
+
+    record = sample_record()
+    closed = []
+
+    class Filter:
+        def __init__(self):
+            self.text = "查看全部"
+
+        def set_text(self, text):
+            self.text = text
+
+    class Window:
+        def winfo_exists(self):
+            return True
+
+        def destroy(self):
+            closed.append(True)
+
+    dummy = SimpleNamespace(
+        records=[record], imported={"C:/a.xlsx|('S', 1, 2, 3)", "C:/b.pdf"},
+        session_path=Path("批次.json"), pending_only=True, filter_button=Filter(),
+        dialogs={"record_edit": Window()}, status=SimpleNamespace(value="", set=lambda v: None),
+        refreshed=False,
+    )
+    dummy.status.set = lambda value: setattr(dummy.status, "value", value)
+    dummy.refresh_records = lambda: setattr(dummy, "refreshed", True)
+
+    App.reset_batch(dummy)
+
+    assert dummy.records == []
+    assert dummy.imported == {"C:/b.pdf"}
+    assert dummy.session_path is None
+    assert dummy.pending_only is False
+    assert dummy.filter_button.text == "只看待核对"
+    assert closed == [True]
+    assert dummy.refreshed is True
+    assert "已清空当前批次" in dummy.status.value
+
+
 def test_detail_total_row_is_auto_skipped_and_not_counted():
     from excel_entry.app import detail_total_record
 
