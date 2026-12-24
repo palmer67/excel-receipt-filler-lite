@@ -20,7 +20,7 @@ from openpyxl.utils import column_index_from_string, get_column_letter, range_bo
 from openpyxl.utils.cell import coordinate_from_string
 
 from .domain import mapped_values, unique_file
-from .pdf_export import convert_excel_to_pdf
+from .pdf_export import convert_excel_to_pdf, normalize_hairline_strokes
 from .workbooks import fit_font_size
 
 MONEY_FORMAT_HINT = ("0.00", "#,##0")
@@ -353,6 +353,7 @@ def _convert_with_check(xlsx_path: Path, pdf_desired: Path, expected_pages: int)
         pdf_path = convert_excel_to_pdf(xlsx_path, pdf_desired)
         try:
             _validate_detail_pdf(pdf_path, expected_pages)
+            normalize_hairline_strokes(pdf_path)
             return pdf_path
         except ValueError as exc:
             last_error = exc

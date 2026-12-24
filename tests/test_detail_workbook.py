@@ -270,6 +270,31 @@ def test_pdf_validation_checks_page_count_only_and_retries(tmp_path, monkeypatch
     doc.close()
 
 
+def test_wps_zero_width_hairline_stroke_rewritten_to_half_point(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    from excel_entry.pdf_export import normalize_hairline_strokes
+
+    path = tmp_path / "hairline.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=100)
+    page.draw_line(pymupdf.Point(20, 20), pymupdf.Point(180, 20), color=(0, 0, 0), width=1)
+    xref = page.get_contents()[0]
+    doc.update_stream(xref, doc.xref_stream(xref) + b"\nq 0 w 20 60 m 180 60 l S Q\n")
+    doc.save(path)
+    doc.close()
+
+    assert normalize_hairline_strokes(path) is True
+    doc = pymupdf.open(path)
+    widths = [round(item.get("width") or 0, 3) for item in doc[0].get_drawings()]
+    content = doc[0].read_contents()
+    doc.close()
+    assert widths == [1.0, 0.5]
+    assert b"0.5 w" in content
+    # 再次处理不应重复改写；不存在的文件保持安静
+    assert normalize_hairline_strokes(path) is False
+    assert normalize_hairline_strokes(tmp_path / "missing.pdf") is False
+
+
 def test_pdf_failure_keeps_xlsx_and_reports_error(tmp_path, monkeypatch):
     pytest.importorskip("pymupdf")
     config, template_path = detail_config()

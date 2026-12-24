@@ -1,8 +1,58 @@
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 import shutil
 import tempfile
+
+# 官方社保明细 PDF 的表格线为 0.5pt 黑色描边；WPS/Excel 把工作簿的 hair 边框
+# 导出成 PDF 线宽 0（设备最细线），在屏幕/打印上明显偏细偏淡，转换后统一改写。
+HAIRLINE_PDF_WIDTH_PT = 0.5
+_ZERO_WIDTH_RE = re.compile(rb"(?<![\d.])0(?:\.0+)?([ \t\r\n]+)w(?![A-Za-z])")
+
+
+def normalize_hairline_strokes(pdf_path, width: float = HAIRLINE_PDF_WIDTH_PT) -> bool:
+    """把 PDF 内容流里的 0 线宽描边（hair 边框）改写为指定 pt 线宽。
+
+    WPS 把 Excel 的 hair 边框导出为 `0 w`（设备最细线），渲染墨宽只有约 0.02pt，
+    与官方 0.5pt 细线差距明显。仅替换线宽操作符，不动路径、文字与其它描边。
+    返回是否发生了改写；PDF 无法打开或没有需要修正的内容时保持原文件不变。
+    """
+    try:
+        import pymupdf
+    except ImportError:
+        return False
+    pdf_path = Path(pdf_path)
+    try:
+        document = pymupdf.open(pdf_path)
+    except Exception:
+        return False
+    number = f"{width:g}".encode("ascii")
+    try:
+        changed = False
+        for page in document:
+            for xref in page.get_contents():
+                data = document.xref_stream(xref)
+                updated, count = _ZERO_WIDTH_RE.subn(
+                    lambda match: number + match.group(1) + b"w", data)
+                if count and updated != data:
+                    document.update_stream(xref, updated)
+                    changed = True
+        if not changed:
+            return False
+        temporary = pdf_path.with_name(pdf_path.name + ".__line_tmp__.pdf")
+        try:
+            document.save(temporary, garbage=3, deflate=True)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            return False
+        document.close()
+        os.replace(temporary, pdf_path)
+        return True
+    finally:
+        if not document.is_closed:
+            document.close()
 
 
 def convert_excel_to_pdf(xlsx_path: Path, pdf_path: Path):
