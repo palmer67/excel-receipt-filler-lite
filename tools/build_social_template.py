@@ -29,6 +29,13 @@ FONT = "宋体"
 # 第 2 行纯中文保持宋体。
 FONT_SONG = "STSong"
 FONT_LATIN = "Times New Roman"
+# 字号微调（官方三行都是 10pt，但 WPS 里 STSong 的 ASCII 比官方 STSong-Light 略宽：
+# 32 位检验码行 10pt 宽 217.6 vs 官方 214.4，右端 253.0 越过 16pt 标题左端 250.4 约 2.6pt，
+# 放大看“尾号 607”会顶到标题“2026”下方。缩到 9.8 后行宽≈213.3、右端≈248.7，
+# 落在标题左端之前约 1.7pt，与官方“刚好相接不重叠”（249.4 vs 249.0）接近；
+# URL 行 10pt 宽 193.8 vs 官方 190.7，缩到 9.8 后右端≈227，贴近官方 225.7。
+CODE_FONT_SIZE = 9.8
+URL_FONT_SIZE = 9.8
 # 官方原 PDF 右侧标签（经办机构/经办日期/险种类型）起点 x=609，K 列从 600 开始；
 # WPS 会裁掉单元格文本开头的普通空格/全角空格，用 en space + thin space 微移 +7.7pt 对齐到 609.25。
 RIGHT_LABEL_SHIFT = "\u2002\u2009"
@@ -51,11 +58,14 @@ DEFAULTS = {
     #   的上沿完整落在单元格裁剪区内，不被 WPS 裁掉）；
     # - 行 3 = 13.0：STSong 10pt 墨迹高 9.25、距行顶 3.4，行裁剪区需 ≥12.65；
     # - 行 4 = 12.2：宋体 10pt 纯中文行，需 ≥12.05；
-    # - 行 5 = 13.0：Times New Roman 10pt 含 URL 下伸部，需 ≥12.9；
-    # - 行 6/7 = 13.7：吸收行 3–5 增量，仍足够 11pt 标签（需 ≥13.3）；
-    #   行 8 仍从原位置开始，单位名称/险种类型与表格顶线位置不变。
+    # - 行 5 = 13.0：Times New Roman 9.8pt 含 URL 下伸部，需 ≥12.7；
+    # - 行 6 = 8.4：K5:N6 底部对齐的“经办机构(签章)”底边落在 115.5（官方 y≈103 起），
+    #   同时行 7 起点上提到 115.5（原 120.75）；
+    # - 行 7 = 20.0：社保编码 / 经办日期由 top 改垂直居中，落在 y≈120（官方 120）；
+    # - 行 8 = 28.65：单位名称 / 险种类型 top 对齐落在 y≈138（官方 138），
+    #   行 1–8 合计仍为 162.75，表格顶线位置不动。
     "first_heights": {
-        1: 50.25, 2: 17.25, 3: 13.0, 4: 12.2, 5: 13.0, 6: 13.7, 7: 13.7, 8: 29.65,
+        1: 50.25, 2: 17.25, 3: 13.0, 4: 12.2, 5: 13.0, 6: 8.4, 7: 20.0, 8: 28.65,
         9: 20.25, 10: 17.25, 25: 16.5, 26: 36.75, 27: 29.25,
     },
     # 续页：没有标题 / 检验码，经办机构等三行上移（行号与首页相同，行 1 高 37.5 + 4 行 0.75）
@@ -181,28 +191,31 @@ def build_sheet(ws, first: bool, params):
         # 标题：16pt 居中于表格宽（A:N = 20..800pt，中心 410 与官方 409 一致）
         merged(ws, "A2:N2", border=False)
         style(ws, "A2", None, size=16, align="center", valign="bottom", border=False)
-        # 左上小字三行：10pt，缩进 1 级（官方 x≈35）；字体见 FONT_SONG / FONT_LATIN 注释
+        # 左上小字三行：缩进 1 级（官方 x≈35）；字体见 FONT_SONG / FONT_LATIN 注释，
+        # 校验码行 / URL 行的字号见 CODE_FONT_SIZE / URL_FONT_SIZE（避免右端顶到标题左端）
         merged(ws, "A3:E3", border=False)
-        style(ws, "A3", None, size=10, align="left", valign="top", border=False, indent=1,
-              font_name=FONT_SONG)
+        style(ws, "A3", None, size=CODE_FONT_SIZE, align="left", valign="top", border=False,
+              indent=1, font_name=FONT_SONG)
         merged(ws, "A4:E4", border=False)
         style(ws, "A4", "此件真伪，可通扫描上方二维码进行校验", size=10, align="left",
               valign="top", border=False, indent=1)
         merged(ws, "A5:E5", border=False)
-        style(ws, "A5", "或访问https://zwfw.rst.fujian.gov.cn/#/authorize", size=10,
+        style(ws, "A5", "或访问https://zwfw.rst.fujian.gov.cn/#/authorize", size=URL_FONT_SIZE,
               align="left", valign="top", border=False, indent=1, font_name=FONT_LATIN)
 
-    # 经办机构(签章)：静态标签（不画章），跨行 5–6 合并、垂直居中，使首页标签落在官方
-    # y≈103 的位置（单占行 6 会被左上三行撑高后的行高推到 y≈109，低 2mm）；
-    # 续页行 5 极矮（0.75pt），合并后位置与原先基本一致。
-    # 社保编码 / 经办日期 / 单位名称 / 险种类型由引擎按 fields 写入（首页与续页同一行号）。
+    # 经办机构(签章)：静态标签（不画章），跨行 5–6 合并。
+    # 首页行 6 压到 8.4 后若仍垂直居中，标签会被拉到 y≈100（官方 103），改底部对齐落到 y≈103；
+    # 续页行 5 极矮（0.75pt），保持垂直居中（与官方续页 y≈45 一致）。
+    # 社保编码 / 经办日期：首页行 7 高 20 且垂直居中，落到官方 y≈120；续页仍 top 对齐（y≈62）。
+    # 单位名称 / 险种类型由引擎按 fields 写入（首页与续页同一行号，均 top 对齐到 y≈138 / 80）。
     merged(ws, "K5:N6", border=False)
     style(ws, "K5", RIGHT_LABEL_SHIFT + "经办机构(签章)：", size=11, align="left",
-          valign="center", border=False)
+          valign="bottom" if first else "center", border=False)
+    row7_align = "center" if first else "top"
     merged(ws, "A7:E7", border=False)
-    style(ws, "A7", None, size=11, align="left", valign="top", border=False)
+    style(ws, "A7", None, size=11, align="left", valign=row7_align, border=False)
     merged(ws, "K7:N7", border=False)
-    style(ws, "K7", None, size=11, align="left", valign="top", border=False)
+    style(ws, "K7", None, size=11, align="left", valign=row7_align, border=False)
     merged(ws, "A8:E8", border=False)
     style(ws, "A8", None, size=11, align="left", valign="top", border=False)
     merged(ws, "K8:N8", border=False)

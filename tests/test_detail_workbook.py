@@ -479,23 +479,29 @@ def test_social_template_header_layout_fonts_and_borders_match_official():
         book = load_workbook(template_path)
         first = book["首页"]
         heights = {r: first.row_dimensions[r].height for r in range(1, 9)}
-        # 行 3 = STSong 10pt（需 ≥12.65）、行 4 = 宋体 10pt（需 ≥12.05）、行 5 = Times URL（需 ≥12.9）
+        # 行 3 = STSong 9.8pt（需 ≥12.3）、行 4 = 宋体 10pt（需 ≥12.05）、行 5 = Times 9.8pt URL（需 ≥12.7）
         assert heights[3] >= 12.9 and heights[4] >= 12.2 and heights[5] >= 12.9, name
         # 标题底对齐行 2 底部：行 1 + 行 2 保持 67.5pt，标题垂直位置不变
         assert heights[1] + heights[2] == pytest.approx(67.5)
         # 行 1–8 合计保持 162.75pt，表格顶线位置不变
         assert sum(heights.values()) == pytest.approx(162.75)
-        # 行 6/7 吸收行 3–5 的增量后仍容纳 11pt 标签（需 ≥13.3）
-        assert heights[6] >= 13.7 and heights[7] >= 13.7
-        # 左上三行按官方比例宽度选字体：校验码行 STSong、真伪提示宋体、网址行 Times New Roman
-        assert first["A3"].font.name == "STSong" and first["A3"].font.sz == 10
+        # 行 6 压到 8.4（让 K5:N6 底部对齐的经办机构落到官方 y≈103，行 7 起点上提）、
+        # 行 7 撑到 20.0（社保编码/经办日期居中落 y≈120，两行间距拉回官方 18）、行 8 28.65
+        assert heights[6] == pytest.approx(8.4, abs=0.05)
+        assert heights[7] == pytest.approx(20.0, abs=0.05)
+        assert heights[8] == pytest.approx(28.65, abs=0.05)
+        # 左上三行按官方比例宽度选字体，校验码 / URL 行字号 9.8 防止右端顶到 16pt 标题左端
+        assert first["A3"].font.name == "STSong" and first["A3"].font.sz == 9.8
         assert first["A4"].font.name == "宋体" and first["A4"].font.sz == 10
-        assert first["A5"].font.name == "Times New Roman" and first["A5"].font.sz == 10
-        # 经办机构标签跨行 5–6 合并且垂直居中，落在官方 y≈103（较单占行 6 上移约 7pt）
+        assert first["A5"].font.name == "Times New Roman" and first["A5"].font.sz == 9.8
+        # 经办机构标签跨行 5–6 合并：首页底部对齐（落 y≈103），续页垂直居中（落 y≈45）
         merged = {str(item) for item in first.merged_cells.ranges}
         assert "K5:N6" in merged and "K6:N6" not in merged
         assert first["K5"].value == SOCIAL_SHIFT + "经办机构(签章)："
-        assert first["K5"].alignment.vertical == "center"
+        assert first["K5"].alignment.vertical == "bottom"
+        # 社保编码 / 经办日期：首页垂直居中（落 y≈120），续页仍 top 对齐（y≈62）
+        assert first["A7"].alignment.vertical == "center"
+        assert first["K7"].alignment.vertical == "center"
         # 右侧标签前缀带 en/thin space 微移（普通前导空格会被 WPS 裁掉）
         assert config["prefixes"]["经办日期"].startswith(SOCIAL_SHIFT)
         assert config["prefixes"]["险种类型"].startswith(SOCIAL_SHIFT)
@@ -511,4 +517,7 @@ def test_social_template_header_layout_fonts_and_borders_match_official():
         nxt = book["续页"]
         assert nxt["A11"].border.left.style == "hair"
         assert "K5:N6" in {str(item) for item in nxt.merged_cells.ranges}
+        # 续页保持原对齐：经办机构居中、社保编码/经办日期 top（落点与官方续页一致）
+        assert nxt["K5"].alignment.vertical == "center"
+        assert nxt["A7"].alignment.vertical == "top" and nxt["K7"].alignment.vertical == "top"
         book.close()
