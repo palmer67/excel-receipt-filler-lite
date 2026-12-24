@@ -1,0 +1,364 @@
+"""明细表（kind="detail"）工作簿引擎。
+
+整批记录填进一份可编辑的 xlsx 模板工作簿：按每页行数切分，每页一个工作表
+（首页 + 克隆续页），最后一页保留合计行，页码逐页写入。版式、列宽、行高、
+合并格与打印设置全部来自模板工作簿本身；字段坐标、列映射、合计字段来自
+模板 JSON 的 fields / detail / mappings。PDF 交给 pdf_export 整簿转换，
+不绘制印章、二维码或校验码。
+
+PyMuPDF 在本模块只用于校验 WPS/Excel 转出的 PDF 页数（防止首次读取新工作簿
+偶发缩放/多页），不参与任何版式绘制。
+"""
+from __future__ import annotations
+
+from copy import copy
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from openpyxl import load_workbook
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
+from openpyxl.utils.cell import coordinate_from_string
+
+from .domain import mapped_values, unique_file
+from .pdf_export import convert_excel_to_pdf
+from .workbooks import fit_font_size
+
+MONEY_FORMAT_HINT = ("0.00", "#,##0")
+
+
+def resolve_workbook_path(config: dict, template_path) -> Path:
+    """模板工作簿路径：模板配置 JSON 旁边的 workbook，或直接给的 xlsx。"""
+    path = Path(template_path)
+    if path.suffix.lower() in (".xlsx", ".xlsm"):
+        return path
+    name = config.get("workbook")
+    if not name:
+        raise ValueError("明细表模板缺少 workbook 配置")
+    return path.parent / name
+
+
+def to_decimal(value):
+    if value is None:
+        return None
+    text = str(value).strip().replace(",", "").replace("，", "")
+    if not text:
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def total_marker_field(config: dict) -> str:
+    """判定源表合计行只看这一列（模板 detail.total_marker_field，默认序号列）。"""
+    detail = config.get("detail") or {}
+    field = detail.get("total_marker_field")
+    if field:
+        return field
+    columns = detail.get("columns") or {}
+    return columns.get("A", "序号")
+
+
+def is_total_row(values: dict, config: dict) -> bool:
+    """源表合计行判定：仅当指定判定列的取值以「合计」开头。"""
+    value = values.get(total_marker_field(config))
+    return str(value or "").strip().startswith("合计")
+
+
+def detail_rows(records, config: dict, common: dict) -> list[dict]:
+    """按 mappings 取数，剔除空白行与源表自带合计行，缺省序号按顺序补齐。"""
+    mappings = config.get("mappings", {})
+    rows = [mapped_values(record, mappings, common) for record in records]
+    rows = [row for row in rows
+            if any(str(value).strip() for value in row.values() if value is not None)
+            and not is_total_row(row, config)]
+    for index, row in enumerate(rows, 1):
+        if not str(row.get("序号", "")).strip():
+            row["序号"] = str(index)
+    return rows
+
+
+def compute_totals(rows: list[dict], config: dict) -> dict[str, Decimal | None]:
+    """按 detail.total_fields 对全部明细行重算合计；没有任何数值时返回 None。"""
+    totals: dict[str, Decimal | None] = {}
+    for field in (config.get("detail", {}).get("total_fields") or {}).values():
+        total = Decimal("0")
+        seen = False
+        for row in rows:
+            number = to_decimal(row.get(field, ""))
+            if number is None:
+                continue
+            total += number
+            seen = True
+        totals[field] = total if seen else None
+    return totals
+
+
+def _summary_amount(totals: dict[str, Decimal | None], config: dict) -> Decimal:
+    fields = list((config.get("detail", {}).get("total_fields") or {}).values())
+    for preferred in ("缴费总金额", "合计金额"):
+        if preferred in totals:
+            return totals[preferred] or Decimal("0.00")
+    if fields:
+        return totals.get(fields[-1]) or Decimal("0.00")
+    return Decimal("0.00")
+
+
+def _write_value(cell, value):
+    if value is None or str(value).strip() == "":
+        cell.value = None
+        return
+    number_format = cell.number_format or "General"
+    if any(hint in number_format for hint in MONEY_FORMAT_HINT):
+        number = to_decimal(value)
+        if number is not None:
+            cell.value = number
+            return
+    cell.value = str(value).strip()
+
+
+def _delete_rows(ws, start: int, count: int):
+    """删行并同步行高、合并区与合并区外框（openpyxl delete_rows 不搬这些）。"""
+    if count <= 0:
+        return
+    moved = []
+    for merged in list(ws.merged_cells.ranges):
+        if merged.max_row < start:
+            continue
+        borders = {}
+        for row in range(merged.min_row, merged.max_row + 1):
+            for col in range(merged.min_col, merged.max_col + 1):
+                borders[(row, col)] = copy(ws.cell(row, col).border)
+        ws.unmerge_cells(str(merged))
+        if merged.min_row >= start + count:
+            moved.append((merged.min_row - count, merged.min_col,
+                          merged.max_row - count, merged.max_col, borders, count, 0))
+    heights = {row: ws.row_dimensions[row].height for row in range(1, ws.max_row + count + 1)}
+    ws.delete_rows(start, count)
+    for row in range(start, ws.max_row + count + 1):
+        ws.row_dimensions[row].height = heights.get(row + count)
+    for row1, col1, row2, col2, borders, row_shift, col_shift in moved:
+        ws.merge_cells(start_row=row1, start_column=col1, end_row=row2, end_column=col2)
+        for row in range(row1, row2 + 1):
+            for col in range(col1, col2 + 1):
+                ws.cell(row, col).border = borders[(row + row_shift, col + col_shift)]
+
+
+def _print_bounds(ws):
+    area = ws.print_area or ""
+    if isinstance(area, (list, tuple)):
+        area = area[0] if area else ""
+    text = str(area).split("!")[-1].replace("$", "")
+    if not text:
+        return 1, 1, ws.max_column, ws.max_row
+    return range_boundaries(text)
+
+
+def _clone_layout_sheet(wb, source, title: str):
+    """克隆续页工作表，并补上 copy_worksheet 不会复制的页脚、打印区域等。"""
+    target = wb.copy_worksheet(source)
+    target.title = title
+    target.oddFooter = copy(source.oddFooter)
+    target.evenFooter = copy(source.evenFooter)
+    target.firstFooter = copy(source.firstFooter)
+    target.oddHeader = copy(source.oddHeader)
+    target.evenHeader = copy(source.evenHeader)
+    target.firstHeader = copy(source.firstHeader)
+    target.print_options = copy(source.print_options)
+    target.sheet_view.showGridLines = source.sheet_view.showGridLines
+    c1, r1, c2, r2 = _print_bounds(source)
+    target.print_area = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{r2}"
+    return target
+
+
+def build_detail_workbook(rows: list[dict], config: dict, template_path, destination,
+                          meta: dict | None = None) -> dict:
+    """把 rows 填进模板工作簿并保存到 destination，返回行数/页数/合计。"""
+    if not config.get("mappings_confirmed"):
+        raise ValueError("字段对应关系尚未确认")
+    detail = config.get("detail") or {}
+    for key in ("rows_per_page", "start_row", "columns"):
+        if key not in detail:
+            raise ValueError(f"明细表模板缺少 detail.{key}")
+    per_page = int(detail["rows_per_page"])
+    start_row = int(detail["start_row"])
+    total_row = int(detail.get("total_row", start_row + per_page))
+    columns = detail["columns"]
+    total_fields = detail.get("total_fields") or {}
+    total_text_column = detail.get("total_text_column")
+    total_text_field = detail.get("total_text_field")
+    page_no_cell = detail.get("page_no_cell")
+    page_total_cell = detail.get("page_total_cell")
+    fields = config.get("fields") or {}
+    prefixes = config.get("prefixes") or {}
+    autofit = config.get("autofit") or {}
+    sheets = config.get("sheets") or {}
+    merged_meta = {**config.get("meta", {}), **(meta or {})}
+    meta_values = {key: merged_meta.get(key, "") for key in fields}
+
+    workbook_path = resolve_workbook_path(config, template_path)
+    if not workbook_path.is_file():
+        raise FileNotFoundError(f"模板 Excel 不存在：{workbook_path}")
+    book = load_workbook(workbook_path)
+    try:
+        first_name = sheets.get("first", "首页")
+        next_name = sheets.get("next", "续页")
+        if first_name not in book.sheetnames:
+            raise ValueError(f"模板缺少工作表：{first_name}")
+        first_sheet = book[first_name]
+        next_sheet = book[next_name] if next_name in book.sheetnames else None
+        bounds = {first_name: _print_bounds(first_sheet)}
+        if next_sheet is not None:
+            bounds[next_name] = _print_bounds(next_sheet)
+
+        chunks = [rows[i:i + per_page] for i in range(0, len(rows), per_page)] or [[]]
+        page_count = len(chunks)
+        pages = [first_sheet]
+        for index in range(1, page_count):
+            if next_sheet is None:
+                raise ValueError(f"模板缺少续页工作表：{next_name}")
+            pages.append(_clone_layout_sheet(book, next_sheet, f"__page{index + 1}"))
+        if next_sheet is not None:
+            book.remove(next_sheet)
+
+        autofit_columns = {field: col for col, field in columns.items()}
+        totals = compute_totals(rows, config)
+        first_record = rows[0] if rows else {}
+
+        def fill_sheet(ws, page_index, chunk, is_last):
+            unused = per_page - len(chunk) if is_last else 0
+            if is_last:
+                cut_row = start_row + len(chunk)
+                if unused:
+                    _delete_rows(ws, cut_row, unused)
+                shift = unused
+            else:
+                _delete_rows(ws, total_row, 1)
+                cut_row = total_row + 1
+                shift = 1
+
+            def translate(row: int) -> int:
+                if is_last:
+                    return row - shift if unused and row >= cut_row else row
+                return row - 1 if row >= cut_row else row
+
+            for field, region in fields.items():
+                col1, row1, _, _ = range_boundaries(region)
+                value = meta_values.get(field, "")
+                text = "" if value is None else str(value)
+                cell = ws.cell(translate(row1), col1)
+                cell.value = (prefixes.get(field, "") + text) if (prefixes.get(field) or text) else None
+
+            for offset, row in enumerate(chunk):
+                excel_row = start_row + offset
+                for col, field in columns.items():
+                    _write_value(ws[f"{col}{excel_row}"], row.get(field, ""))
+                for field, options in autofit.items():
+                    col = autofit_columns.get(field)
+                    if not col:
+                        continue
+                    cell = ws[f"{col}{excel_row}"]
+                    if cell.value in (None, ""):
+                        continue
+                    size = fit_font_size(str(cell.value), options.get("usable"),
+                                         options.get("base"), options.get("min", 6))
+                    font = copy(cell.font)
+                    font.sz = size
+                    cell.font = font
+                    alignment = copy(cell.alignment)
+                    alignment.shrink_to_fit = False
+                    cell.alignment = alignment
+
+            if is_last:
+                total_row_now = translate(total_row)
+                if total_text_column and total_text_field:
+                    text = str(first_record.get(total_text_field, "") or "").strip()
+                    ws[f"{total_text_column}{total_row_now}"] = text or None
+                for col, field in total_fields.items():
+                    value = totals.get(field)
+                    ws[f"{col}{total_row_now}"] = value if value is not None else None
+
+            if page_no_cell:
+                col, row = coordinate_from_string(page_no_cell)
+                ws.cell(translate(int(row)), column_index_from_string(col)).value = f"第{page_index + 1}页"
+            if page_total_cell:
+                col, row = coordinate_from_string(page_total_cell)
+                ws.cell(translate(int(row)), column_index_from_string(col)).value = f"共{page_count}页"
+
+            c1, r1, c2, r2 = bounds[first_name if page_index == 0 else next_name]
+            ws.print_area = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{max(r1, r2 - shift)}"
+
+        for index, (ws, chunk) in enumerate(zip(pages, chunks)):
+            fill_sheet(ws, index, chunk, index == page_count - 1)
+        for index, ws in enumerate(pages, 1):
+            ws.title = f"第{index}页"
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        book.save(destination)
+    except Exception:
+        Path(destination).unlink(missing_ok=True)
+        raise
+    finally:
+        book.close()
+    return {
+        "rows": len(rows),
+        "pages": page_count,
+        "totals": {field: (f"{value:,.2f}" if value is not None else "") for field, value in totals.items()},
+        "amount": f"{_summary_amount(totals, config):,.2f}",
+    }
+
+
+def _validate_detail_pdf(pdf_path: Path, expected_pages: int):
+    """只校验整簿转出的 PDF 页数；PyMuPDF 仅用于读取页数，不参与绘制。"""
+    try:
+        import pymupdf
+    except ImportError:
+        return
+    doc = pymupdf.open(pdf_path)
+    try:
+        if len(doc) != expected_pages:
+            raise ValueError(f"PDF 页数异常：期望 {expected_pages} 页，实际 {len(doc)} 页")
+    finally:
+        doc.close()
+
+
+def _convert_with_check(xlsx_path: Path, pdf_desired: Path, expected_pages: int) -> Path:
+    # WPS 首次读取新写出的工作簿偶发列宽缩放异常，转换后校验页数/页面尺寸再重试。
+    last_error = None
+    for _ in range(3):
+        pdf_path = convert_excel_to_pdf(xlsx_path, pdf_desired)
+        try:
+            _validate_detail_pdf(pdf_path, expected_pages)
+            return pdf_path
+        except ValueError as exc:
+            last_error = exc
+            Path(pdf_path).unlink(missing_ok=True)
+    raise last_error
+
+
+def export_detail_workbook(records, config: dict, template_path, directory: Path, common: dict,
+                           stem: str | None = None):
+    """整批导出：一份 xlsx 工作簿 + 一份整簿转出的 PDF。返回（xlsx, pdf, 汇总）。"""
+    if not config.get("mappings_confirmed"):
+        raise ValueError("字段对应关系尚未确认")
+    rows = detail_rows(records, config, common)
+    meta = {key: (common.get(key) or config.get("meta", {}).get(key, ""))
+            for key in (config.get("fields") or {})}
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = stem or config.get("name", "明细表")
+    xlsx_path = unique_file(directory, stem, ".xlsx")
+    try:
+        summary = build_detail_workbook(rows, config, template_path, xlsx_path, meta)
+    except Exception:
+        xlsx_path.unlink(missing_ok=True)
+        raise
+    summary["pdf_error"] = ""
+    try:
+        pdf_path = _convert_with_check(xlsx_path, xlsx_path.with_suffix(".pdf"), summary["pages"])
+    except Exception as exc:
+        # PDF 转换失败不回滚已生成的 xlsx，由调用方分别报告 Excel / PDF 状态。
+        pdf_path = ""
+        summary["pdf_error"] = str(exc)
+    return xlsx_path, pdf_path, summary

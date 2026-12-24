@@ -12,7 +12,8 @@
 | `excel_input.py` | 源工作簿读取、表头识别、数据范围推断、尾注裁剪 |
 | `template_import.py` | 导入手绘 xlsx 模板、占位符解析、DrawingML 形状检测 |
 | `recognition.py` | 图片 / PDF 本地 OCR（PaddleOCR） |
-| `pdf_export.py` | WPS 表格 COM 转 PDF |
+| `pdf_export.py` | WPS 表格 COM 转 PDF（未装 WPS 时回退 Microsoft Excel） |
+| `detail_workbook.py` | 明细表模板（kind=detail）整批填一份 xlsx 工作簿（首页/续页克隆、合计、页码、autofit），再经 `pdf_export` 整簿转 PDF；PyMuPDF 仅用于校验转出 PDF 页数 |
 | `batch_manifest.py` | 批次清单（来源行号、模板哈希、失败原因、金额合计） |
 | `editors.py` | 模板校正窗口 |
 | `theme.py` / `ui_kit.py` | 浅色主题 token 与自绘控件（按钮、菜单、下拉框） |

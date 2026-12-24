@@ -27,7 +27,16 @@ def convert_excel_to_pdf(xlsx_path: Path, pdf_path: Path):
         try:
             pythoncom.CoInitialize()
             initialized = True
-            application = win32com.client.DispatchEx("ket.Application")
+            # 优先 WPS 表格（既有路径）；本机未装 WPS 时回退到已注册的 Microsoft Excel。
+            dispatch_errors = []
+            for prog_id in ("ket.Application", "Excel.Application"):
+                try:
+                    application = win32com.client.DispatchEx(prog_id)
+                    break
+                except Exception as exc:
+                    dispatch_errors.append(exc)
+            if application is None:
+                raise RuntimeError("PDF 转换需要本机预装并注册 WPS 表格或 Microsoft Excel") from dispatch_errors[-1]
             application.Visible = False
             application.DisplayAlerts = False
             application.AskToUpdateLinks = False

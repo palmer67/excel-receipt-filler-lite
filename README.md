@@ -1,6 +1,6 @@
 # 资料转 Excel 离线工具（精简版）
 
-把客户提供的银行流水明细，按公司自己的回单模板批量填好、逐条核对、导出可打印的 Excel 与 PDF。
+把客户提供的银行流水明细，按公司自己的回单模板批量填好、逐条核对、导出可打印的 Excel 与 PDF；也支持把多条明细整批套进一份多页明细表模板（如医保、生育缴费明细）导出。
 
 **Windows 便携版，日常运行完全离线，客户资料不出本机。**
 
@@ -14,7 +14,7 @@
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-77%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-91%20passed-brightgreen">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
 
@@ -38,11 +38,12 @@ IPO 咨询项目里，一个批次常要出几十到上百份银行回单。手�
 | 能力 | 说明 |
 | --- | --- |
 | 批量套版 | 一条 Excel 明细 → 每条一个回单文件，命名规则可配 |
+| 明细表整批导出 | 多条数据整批套进一份多页明细表模板（如医保、生育缴费明细），自动分页、重算合计 |
 | 字段对应 | 模板字段绑定到「数据列 / 本批公共值 / 固定值」，每批配一次 |
 | 方向推导 | 按转入、转出金额自动判断汇入汇出，付款人与收款人整组互换 |
 | 逐条核对 | 点开一条记录，来源单元格与原值在该行下方展开；改的是输出，不动源文件 |
 | 字号自适应 | 长公司名按格宽连续缩放，不会因为多一个字就整档变小 |
-| PDF 导出 | 调用本机 WPS 表格，保留模板分页设置，失败可单独重试 |
+| PDF 导出 | 优先调用本机 WPS 表格（未安装时回退 Microsoft Excel），保留模板分页设置，失败可单独重试 |
 | 单据提取 | 仅支持带文字层的 PDF（直接读文本层）；图片与扫描件需完整版 |
 | 模板校正 | 内置编辑器改字体、对齐、合并、行列尺寸、打印布局 |
 
@@ -65,7 +66,7 @@ IPO 咨询项目里，一个批次常要出几十到上百份银行回单。手�
 
 仓库不含打包产物——精简版每个包约 **89 MB**（完整版约 774 MB，差别全在 PaddleOCR 运行时）。可自行构建（见 [docs/build.md](docs/build.md)），或使用团队内部发布的压缩包。
 
-运行要求：Windows 10/11 64 位；导出 PDF 需预装并注册 WPS 表格。
+运行要求：Windows 10/11 64 位；导出 PDF 需预装并注册 WPS 表格或 Microsoft Excel（优先 WPS）。
 
 ### 从源码运行
 
@@ -153,14 +154,15 @@ excel_entry/          主程序
   excel_input.py      源工作簿读取与数据范围推断
   template_import.py  导入 xlsx 模板（占位符解析）
   recognition.py      图片/PDF 识别入口（精简版不打包 OCR 运行时）
-  pdf_export.py       WPS COM 转 PDF
+  pdf_export.py       WPS / Excel COM 转 PDF
+  detail_workbook.py  明细表整批分页套版引擎
   batch_manifest.py   批次清单
   editors.py          模板校正窗口
   theme.py            配色、圆角与尺寸 token（浅色）
   ui_kit.py           自绘控件：按钮、菜单、下拉框
   record_table.py     自绘明细表与行内核对区
   runtime.py          离线运行、路径解析、OCR 能力判断
-tests/                77 项自动化测试
+tests/                91 项自动化测试
 tools/                开发辅助脚本（界面预览、批处理演示等）
 templates/            内置汇入/汇出模板
 examples/demo/        虚构公司的示例模板与数据

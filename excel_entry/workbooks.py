@@ -11,7 +11,8 @@ import math
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.styles import Alignment, Border, Font, Side
-from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
+from openpyxl.utils.cell import coordinate_from_string
 from openpyxl.worksheet.page import PageMargins
 
 from .domain import (build_export_name, direction_and_issues, mapped_values, money, save_json,
@@ -303,6 +304,72 @@ def create_receipt_template(directory: Path, direction: str):
 
 def load_template(path: Path):
     config = json.loads(path.read_text(encoding="utf-8"))
+    if config.get("kind") == "detail":
+        detail = config.get("detail")
+        if not isinstance(detail, dict) or not detail:
+            raise ValueError("明细表模板缺少 detail 段")
+        for key in ("rows_per_page", "start_row", "columns"):
+            if key not in detail:
+                raise ValueError(f"明细表模板缺少 detail.{key}")
+        columns = detail["columns"]
+        if not isinstance(columns, dict) or not columns:
+            raise ValueError("明细表模板 detail.columns 不能为空")
+        fields_in_columns = []
+        for col, field in columns.items():
+            try:
+                if column_index_from_string(str(col)) < 1:
+                    raise ValueError
+            except Exception as exc:
+                raise ValueError(f"明细表模板 detail.columns 列号无效：{col}") from exc
+            if not str(field or "").strip():
+                raise ValueError(f"明细表模板 detail.columns.{col} 缺少字段名")
+            fields_in_columns.append(str(field))
+        if len(set(fields_in_columns)) != len(fields_in_columns):
+            raise ValueError("明细表模板 detail.columns 字段名重复")
+        marker = detail.get("total_marker_field")
+        if marker and marker not in fields_in_columns:
+            raise ValueError(f"明细表模板 detail.total_marker_field 不在 columns 中：{marker}")
+        for col in (detail.get("total_fields") or {}):
+            try:
+                column_index_from_string(str(col))
+            except Exception as exc:
+                raise ValueError(f"明细表模板 detail.total_fields 列号无效：{col}") from exc
+        for key in ("page_no_cell", "page_total_cell"):
+            if detail.get(key):
+                try:
+                    coordinate_from_string(str(detail[key]))
+                except Exception as exc:
+                    raise ValueError(f"明细表模板 detail.{key} 单元格无效：{detail[key]}") from exc
+        if not config.get("workbook"):
+            raise ValueError("明细表模板缺少 workbook")
+        sheets = config.get("sheets") or {}
+        if not sheets.get("first") or not sheets.get("next"):
+            raise ValueError("明细表模板缺少 sheets.first / sheets.next")
+        book_path = (path.parent / config["workbook"]).resolve()
+        if not book_path.is_file():
+            raise ValueError("模板 Excel 不存在")
+        with book_path.open("rb") as stream:
+            book = load_workbook(stream)
+            try:
+                for key in ("first", "next"):
+                    name = sheets.get(key)
+                    if name not in book.sheetnames:
+                        raise ValueError(f"模板缺少工作表：{name}")
+                first_sheet = book[sheets["first"]]
+                for field, region in (config.get("fields") or {}).items():
+                    try:
+                        c1, r1, c2, r2 = range_boundaries(region)
+                    except Exception as exc:
+                        raise ValueError(f"字段位置无效：{field}") from exc
+                    if c1 < 1 or r1 < 1 or c2 > 16384 or r2 > 1048576:
+                        raise ValueError(f"字段位置无效：{field}")
+                    for merged in first_sheet.merged_cells.ranges:
+                        if (first_sheet.cell(r1, c1).coordinate in merged
+                                and (r1, c1) != (merged.min_row, merged.min_col)):
+                            raise ValueError(f"字段 {field} 指向合并区域内部，请改为左上角")
+            finally:
+                book.close()
+        return config, book_path
     book_path = (path.parent / config["workbook"]).resolve()
     if not book_path.is_file():
         raise ValueError("模板 Excel 不存在")
