@@ -70,8 +70,20 @@ def record_preview(record, direction="", amount="", issues=()):
     return date or "—", counterparty or "—", direction or "待确认", format_amount(amount) or "—", summary or "—"
 
 
-def record_status(record, issues, mappings_ready):
-    if record.skipped:
+def detail_total_record(record, config, common):
+    """明细表源表自带的合计行：导出时不进明细，界面按已跳过处理。"""
+    if not config or config.get("kind") != "detail":
+        return False
+    try:
+        _, values, _ = validate_record(record, config, common)
+    except Exception:
+        return False
+    return any(str(value).strip().startswith("合计")
+               for value in values.values() if value is not None)
+
+
+def record_status(record, issues, mappings_ready, auto_skipped=False):
+    if record.skipped or auto_skipped:
         return "已跳过", ""
     if record.output:
         return "已导出", "success"
@@ -144,6 +156,15 @@ def missing_template_mappings(config, required, mappings):
     if config.get("kind") == "receipt":
         return missing_receipt_mappings(mappings)
     return missing_required_mappings(required, mappings)
+
+
+def detail_mapping_config(config, mappings, required):
+    """明细模板保存字段对应：只改 mappings / required，版式 layout 原样保留。"""
+    updated = deepcopy(config)
+    updated["mappings"] = {key: value for key, value in mappings.items() if value}
+    updated["required"] = sorted(required)
+    updated["mappings_confirmed"] = True
+    return updated
 
 
 def persist_bundled_template(source_path, user_template_root):
@@ -731,6 +752,21 @@ class App(tk.Tk):
                   wraplength=1100, justify="left").pack(anchor="w", padx=14)
         header, start, end = tk.StringVar(value="1"), tk.StringVar(value="2"), tk.StringVar()
         summary = tk.StringVar()
+        def refresh_preview(*args):
+            info = metadata[selected_sheet.get()]
+            preview.delete(*preview.get_children())
+            header_row = int(header.get()) if header.get().isdigit() else 0
+            headers = info["preview"][header_row - 1] if 0 < header_row <= len(info["preview"]) else []
+            for column in range(1, max_columns + 1):
+                name = headers[column - 1].strip() if column <= len(headers) else ""
+                preview.heading(f"c{column}", text=name or f"第{column}列")
+            candidate_set = set(info["candidate_rows"])
+            first = int(start.get()) if start.get().isdigit() else 1
+            sample_rows = [row_number for row_number in sorted(candidate_set)
+                           if first <= row_number <= info["last_data_row"]][:8]
+            for row_number in sample_rows:
+                values = info["preview"][row_number - 1] if row_number <= len(info["preview"]) else []
+                preview.insert("", "end", values=(row_number, *(values + [""] * (max_columns - len(values)))))
         def update_preview(*args):
             info = metadata[selected_sheet.get()]
             candidates = [(sum(bool(v) for v in row), i) for i, row in enumerate(info["preview"], 1)]
@@ -738,20 +774,11 @@ class App(tk.Tk):
             header.set(str(guess))
             start.set(str(guess + 1))
             end.set(str(info["last_data_row"]))
-            preview.delete(*preview.get_children())
-            headers = info["preview"][guess - 1] if info["preview"] else []
-            for column in range(1, max_columns + 1):
-                name = headers[column - 1].strip() if column <= len(headers) else ""
-                preview.heading(f"c{column}", text=name or f"第{column}列")
-            candidate_set = set(info["candidate_rows"])
-            sample_rows = [row_number for row_number in sorted(candidate_set)
-                           if start.get().isdigit() and int(start.get()) <= row_number <= info["last_data_row"]][:8]
-            for row_number in sample_rows:
-                values = info["preview"][row_number - 1] if row_number <= len(info["preview"]) else []
-                preview.insert("", "end", values=(row_number, *(values + [""] * (max_columns - len(values)))))
+            refresh_preview()
             update_summary()
         combo.bind("<<ComboboxSelected>>", update_preview)
         def update_summary(*args):
+            refresh_preview()
             info = metadata[selected_sheet.get()]
             try:
                 first, last = int(start.get()), int(end.get())
@@ -1130,6 +1157,7 @@ class App(tk.Tk):
             show_info("字段对应", "请先建立或加载目标模板。", parent=self)
             return
         config = self.templates[index][0]
+        is_detail = config.get("kind") == "detail"
         if not self.claim_dialog("mapping", "字段对应"):
             return
         dialog = tk.Toplevel(self)
@@ -1157,7 +1185,9 @@ class App(tk.Tk):
 
         picker.bind("<<ComboboxSelected>>", switch_template)
 
-        if config.get("fields"):
+        if is_detail:
+            hint = "明细表模板：表格列出全部版式明细列，逐行选中后选择对应的来源 Excel 列。无表头列显示为「列N」，可直接在来源框输入或选择；保存后写回模板 JSON。"
+        elif config.get("fields"):
             hint = "已按列名预填候选对应，请逐项核对后保存。可输入 公共:本方户名 或 固定:内容；编号不会自动互相替代。"
         else:
             hint = "这是普通手绘模板，未检测到占位符。请逐项填写业务字段和目标单元格/区域，再选择来源后保存。"
@@ -1167,23 +1197,36 @@ class App(tk.Tk):
                  wraplength=980, justify="left", anchor="w").pack(fill="x", padx=12, pady=8)
         tk.Frame(band, bg=BORDER, height=1).pack(fill="x")
         tree = ttk.Treeview(dialog, columns=("field", "cell", "source", "required"), show="headings")
-        for key, label, width in (("field", "业务字段", 180), ("cell", "目标区域", 140), ("source", "来源字段 / 公共值 / 固定值", 480), ("required", "必填", 70)):
+        if is_detail:
+            columns_spec = (("field", "明细列", 180), ("cell", "版式列", 120),
+                            ("source", "来源 Excel 列（可直接输入列名）", 520), ("required", "必填", 70))
+        else:
+            columns_spec = (("field", "业务字段", 180), ("cell", "目标区域", 140),
+                            ("source", "来源字段 / 公共值 / 固定值", 480), ("required", "必填", 70))
+        for key, label, width in columns_spec:
             tree.heading(key, text=label)
             tree.column(key, width=width)
         tree.pack(fill="both", expand=True, padx=10, pady=(10, 0))
-        fields = dict(config["fields"])
+        if is_detail:
+            # 明细表的版式列由模板 layout.columns 决定，这里只调整每列取哪个源列。
+            fields = {column["field"]: f"第{position}列"
+                      for position, column in enumerate(config.get("layout", {}).get("columns", []), 1)}
+        else:
+            fields = dict(config["fields"])
         mappings = dict(config.get("mappings", {}))
         required = set(config.get("required", []))
-        try:
-            book = load_workbook(self.templates[index][1], read_only=True)
+        sheet_names = []
+        if not is_detail:
             try:
-                sheet_names = list(book.sheetnames)
-            finally:
-                book.close()
-        except Exception as exc:
-            show_error("字段对应", f"无法读取模板工作表：{exc}", parent=dialog)
-            dialog.destroy()
-            return
+                book = load_workbook(self.templates[index][1], read_only=True)
+                try:
+                    sheet_names = list(book.sheetnames)
+                finally:
+                    book.close()
+            except Exception as exc:
+                show_error("字段对应", f"无法读取模板工作表：{exc}", parent=dialog)
+                dialog.destroy()
+                return
         sheet_var = tk.StringVar(value=config.get("sheet", sheet_names[0] if sheet_names else ""))
         if config.get("kind") == "receipt":
             for field in ("对方户名", "对方账号", "对方开户行", "本方户名", "本方账号", "本方开户行", "转入金额", "转出金额", "回单类型"):
@@ -1198,26 +1241,31 @@ class App(tk.Tk):
         Button(controls, text="应用此行", command=lambda: apply(), kind="secondary", bg=WINDOW_BG,
                height=30).pack(side="right", padx=(6, 0))
         ttk.Checkbutton(controls, text="必填", variable=required_var).pack(side="right")
-        if len(sheet_names) > 1:
-            ttk.Label(controls, text="目标工作表").pack(side="left")
-            Combobox(controls, textvariable=sheet_var, values=sheet_names, state="readonly",
-                     width=20, bg=WINDOW_BG).pack(side="left", padx=(4, 8))
+        if is_detail:
+            tk.Label(controls, text="先选中明细列，再选择来源列", bg=WINDOW_BG, fg=MUTED,
+                     font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 12))
         else:
-            ttk.Label(controls, text="目标工作表").pack(side="left")
-            tk.Label(controls, text=sheet_names[0] if sheet_names else "—", bg=PANEL_BG, fg=TEXT,
-                     padx=8, pady=2, font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 4))
-            tk.Label(controls, text="(模板仅此一个)", bg=WINDOW_BG, fg=MUTED,
-                     font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 8))
-        for label, var, width in (("业务字段", name_var, 12), ("目标区域", cell_var, 12)):
-            ttk.Label(controls, text=label).pack(side="left")
-            Entry(controls, textvariable=var, width=width, bg=WINDOW_BG).pack(side="left", padx=(4, 10))
+            if len(sheet_names) > 1:
+                ttk.Label(controls, text="目标工作表").pack(side="left")
+                Combobox(controls, textvariable=sheet_var, values=sheet_names, state="readonly",
+                         width=20, bg=WINDOW_BG).pack(side="left", padx=(4, 8))
+            else:
+                ttk.Label(controls, text="目标工作表").pack(side="left")
+                tk.Label(controls, text=sheet_names[0] if sheet_names else "—", bg=PANEL_BG, fg=TEXT,
+                         padx=8, pady=2, font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 4))
+                tk.Label(controls, text="(模板仅此一个)", bg=WINDOW_BG, fg=MUTED,
+                         font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 8))
+            for label, var, width in (("业务字段", name_var, 12), ("目标区域", cell_var, 12)):
+                ttk.Label(controls, text=label).pack(side="left")
+                Entry(controls, textvariable=var, width=width, bg=WINDOW_BG).pack(side="left", padx=(4, 10))
         ttk.Label(controls, text="来源").pack(side="left")
         Combobox(controls, textvariable=source_var, values=candidates, state="normal", width=16,
                  bg=WINDOW_BG).pack(side="left", padx=4, fill="x", expand=True)
         def refresh():
             tree.delete(*tree.get_children())
             for field, region in fields.items():
-                tree.insert("", "end", iid=field, values=(field, region, mappings.get(field, ""), "是" if field in required else ""))
+                source = str(mappings.get(field, "")).replace("\n", " ")
+                tree.insert("", "end", iid=field, values=(field, region, source, "是" if field in required else ""))
         def select(event=None):
             if tree.selection():
                 field = tree.selection()[0]
@@ -1230,7 +1278,8 @@ class App(tk.Tk):
             field = name_var.get().strip()
             if not field:
                 return
-            fields[field] = cell_var.get().strip()
+            if not is_detail:
+                fields[field] = cell_var.get().strip()
             mappings[field] = source_var.get().strip()
             if required_var.get():
                 required.add(field)
@@ -1250,6 +1299,30 @@ class App(tk.Tk):
                 required.discard(field)
             refresh()
         def save():
+            if is_detail:
+                missing = missing_required_mappings(required, mappings)
+                if missing:
+                    show_warning("字段对应未完成", "以下必需明细列尚未指定来源：\n" + "、".join(missing) +
+                                 "\n\n请在表格中选中该列，选择或输入来源 Excel 列名后再保存。", parent=dialog)
+                    return
+                try:
+                    updated = detail_mapping_config(config, mappings, required)
+                    temporary = self.template_paths[index].with_suffix(".validate.json")
+                    try:
+                        save_json(temporary, updated)
+                        load_template(temporary)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    save_json(self.template_paths[index], updated)
+                    self.reload_templates()
+                    for record in self.records:
+                        record.output = record.error = record.pdf_output = record.pdf_error = ""
+                    dialog.destroy()
+                    self.refresh_records()
+                    self.status.set("字段对应已保存，已写回明细模板配置。")
+                except Exception as exc:
+                    show_error("字段对应无效", str(exc), parent=dialog)
+                return
             configured_fields = {key: region for key, region in fields.items() if region}
             if not configured_fields:
                 show_warning("字段对应未完成", "请至少添加一个业务字段，并填写目标单元格或区域，例如 B5 或 C8:D8。", parent=dialog)
@@ -1291,12 +1364,14 @@ class App(tk.Tk):
                     self.status.set("字段对应已保存，并同步到汇入、汇出模板。")
             except Exception as exc:
                 show_error("字段对应无效", str(exc), parent=dialog)
-        Button(buttons, text="填入同名候选（仍需核对）", command=suggest, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left")
-        Button(buttons, text="删除字段", command=delete, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=8)
-        Button(buttons, text="按列名重新匹配", command=suggest, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=8)
+        if not is_detail:
+            Button(buttons, text="填入同名候选（仍需核对）", command=suggest, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left")
+            Button(buttons, text="删除字段", command=delete, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=8)
+            Button(buttons, text="按列名重新匹配", command=suggest, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=8)
         Button(buttons, text="确认对应并保存", command=save, kind="primary", bg=WINDOW_BG, height=30).pack(side="right")
-        for field, source in suggest_field_mappings(fields, sources, self.common).items():
-            mappings.setdefault(field, source)
+        if not is_detail:
+            for field, source in suggest_field_mappings(fields, sources, self.common).items():
+                mappings.setdefault(field, source)
         refresh()
 
     def config_for(self, record):
@@ -1372,7 +1447,8 @@ class App(tk.Tk):
                     amount = str(values.get("金额", "") or "")
                 except Exception as exc:
                     issues = [str(exc)]
-            status, _tag = record_status(record, issues, mappings_ready)
+            auto_skipped = detail_total_record(record, config[0] if config else None, self.common)
+            status, _tag = record_status(record, issues, mappings_ready, auto_skipped)
             if status.startswith("待核对"):
                 counts["待核对"] += 1
             else:
@@ -1437,7 +1513,8 @@ class App(tk.Tk):
                 amount = str(values.get("金额", "") or "")
             except Exception as exc:
                 issues = [str(exc)]
-        status, _tag = record_status(record, issues, mappings_ready)
+        auto_skipped = detail_total_record(record, config[0] if config else None, self.common)
+        status, _tag = record_status(record, issues, mappings_ready, auto_skipped)
         return status, issues, direction, amount, config
 
     @staticmethod
@@ -1773,6 +1850,7 @@ class App(tk.Tk):
         jobs = []
         skipped = 0
         blocked = []
+        auto_skipped = set()
         manifest_snapshots = []
         for index, record in enumerate(source_records, 1):
             template = self.config_for(record)
@@ -1785,6 +1863,10 @@ class App(tk.Tk):
                 continue
             if not template[0].get("mappings_confirmed"):
                 blocked.append((record.id, "字段对应关系尚未确认，请先点击“字段对应”"))
+                continue
+            if detail_total_record(record, template[0], common):
+                auto_skipped.add(record.id)
+                skipped += 1
                 continue
             jobs.append((index, deepcopy(record), deepcopy(template)))
         if blocked and not jobs:
@@ -1856,6 +1938,8 @@ class App(tk.Tk):
                     state, reason, output = "待配置", dict(blocked)[record.id], ""
                 elif record.skipped:
                     state, reason, output = "已跳过", "记录已标记跳过", ""
+                elif record.id in auto_skipped:
+                    state, reason, output = "已跳过", "明细表合计行，不计入明细", ""
                 else:
                     state, reason, output = "已跳过", "已导出或本次重试未选择", record.output
                 manifest_items.append({**item, "status": state, "reason": reason,
@@ -1874,7 +1958,7 @@ class App(tk.Tk):
                 by_id[id_].output, by_id[id_].error = output, error
                 if pdf and pdf[0]:
                     by_id[id_].pdf_output, by_id[id_].pdf_error = pdf[0], ""
-            successful = sum(bool(output) for _, output, _ in results)
+            successful = sum(bool(result[1]) for result in results)
             failed = len(results) - successful
             self.refresh_records()
             manifest_text = f"；批次清单：{manifest}" if not manifest.startswith("清单生成失败：") else f"；{manifest}"

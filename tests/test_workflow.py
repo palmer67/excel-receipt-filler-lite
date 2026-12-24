@@ -1108,3 +1108,81 @@ def test_build_label_reports_lite_edition(tmp_path, monkeypatch):
     (tmp_path / "build-info.json").write_text(
         '{"built_at":"2026-11-20T16:30:00+08:00","edition":"lite"}', encoding="utf-8")
     assert version.build_label() == "精简版"
+
+
+def test_detail_total_row_is_auto_skipped_and_not_counted():
+    from excel_entry.app import detail_total_record
+
+    config, _ = load_template(Path(__file__).resolve().parents[1] / "templates" / "医保缴费明细.json")
+    total = Record({"列1": Value("合计："), "人员类型": Value("职工在职"),
+                    "缴费总金额": Value("24350.43")})
+    normal = Record({"列1": Value("1"), "人员姓名": Value("蔡伟祥"),
+                     "证件号码": Value("350500199104274013")})
+    assert detail_total_record(total, config, {}) is True
+    assert detail_total_record(normal, config, {}) is False
+    assert detail_total_record(total, {"kind": "receipt"}, {}) is False
+
+
+def test_detail_mapping_config_only_changes_mappings_and_required():
+    from excel_entry.app import detail_mapping_config
+
+    config = {
+        "name": "医保缴费明细", "kind": "detail", "layout": {"page_width": 750, "columns": []},
+        "mappings": {"人员姓名": "人员姓名", "证件号码": "证件号码", "个人实缴金额": "列13"},
+        "required": ["人员姓名", "证件号码", "个人实缴金额"], "mappings_confirmed": True,
+    }
+    updated = detail_mapping_config(
+        config, {"人员姓名": "列3", "证件号码": "列5", "个人实缴金额": "列12", "序号": ""},
+        {"证件号码", "人员姓名", "个人实缴金额"})
+    assert updated["mappings"] == {"人员姓名": "列3", "证件号码": "列5", "个人实缴金额": "列12"}
+    assert updated["required"] == ["个人实缴金额", "人员姓名", "证件号码"]
+    assert updated["layout"] == config["layout"]
+    assert config["mappings"]["人员姓名"] == "人员姓名"  # 原配置不被就地修改
+
+
+def test_pdf_export_falls_back_to_excel_when_wps_missing(tmp_path, monkeypatch):
+    import sys
+    import types
+    from excel_entry.pdf_export import convert_excel_to_pdf
+
+    source = tmp_path / "record.xlsx"
+    source.write_bytes(b"synthetic xlsx")
+    calls = []
+
+    class FakeDocument:
+        def ExportAsFixedFormat(self, kind, path):
+            Path(path).write_bytes(b"%PDF-1.4 synthetic")
+
+        def Close(self, SaveChanges=False):
+            pass
+
+    class FakeApplication:
+        Visible = True
+        DisplayAlerts = True
+        AskToUpdateLinks = True
+        Workbooks = types.SimpleNamespace(Open=lambda path, **kw: FakeDocument())
+
+        def Quit(self):
+            pass
+
+    client_module = types.ModuleType("win32com.client")
+
+    def dispatch(prog_id):
+        calls.append(prog_id)
+        if prog_id == "ket.Application":
+            raise OSError("无效的类字符串")
+        return FakeApplication()
+
+    client_module.DispatchEx = dispatch
+    win32_module = types.ModuleType("win32com")
+    win32_module.client = client_module
+    pythoncom_module = types.ModuleType("pythoncom")
+    pythoncom_module.CoInitialize = lambda: None
+    pythoncom_module.CoUninitialize = lambda: None
+    monkeypatch.setitem(sys.modules, "win32com", win32_module)
+    monkeypatch.setitem(sys.modules, "win32com.client", client_module)
+    monkeypatch.setitem(sys.modules, "pythoncom", pythoncom_module)
+
+    output = convert_excel_to_pdf(source, tmp_path / "out.pdf")
+    assert output.read_bytes().startswith(b"%PDF")
+    assert calls == ["ket.Application", "Excel.Application"]

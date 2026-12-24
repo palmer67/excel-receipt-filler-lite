@@ -12,7 +12,7 @@
 | `excel_input.py` | 源工作簿读取、表头识别、数据范围推断、尾注裁剪 |
 | `template_import.py` | 导入手绘 xlsx 模板、占位符解析、DrawingML 形状检测 |
 | `recognition.py` | 图片 / PDF 本地 OCR（PaddleOCR） |
-| `pdf_export.py` | WPS 表格 COM 转 PDF |
+| `pdf_export.py` | WPS 表格 COM 转 PDF（未装 WPS 时回退 Microsoft Excel） |
 | `detail_export.py` | 明细表模板（kind=detail）整批分页绘制 PDF + 数据核对 XLSX，坐标来自模板 JSON 的 layout，不经 WPS |
 | `batch_manifest.py` | 批次清单（来源行号、模板哈希、失败原因、金额合计） |
 | `editors.py` | 模板校正窗口 |
