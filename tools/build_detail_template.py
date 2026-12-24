@@ -18,11 +18,12 @@ from openpyxl.worksheet.page import PageMargins
 COLS = "ABCDEFGHIJKL"
 THIN = Side(style="thin", color="000000")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
-FONT = "宋体"
-# 数据区字体：官方原 PDF 用 STSong-Light（比例宽度，数字约 0.46em）；宋体在 WPS 里
-# 把 ASCII 一律按半字宽（0.5em）导出，账目年月/证件号码/金额都比原版宽约 10%~13%，
-# 账目年月会顶满单元格。STSong（华文宋体）与官方同为比例宽度：8pt「202605-202605」
-# 宽 47.0pt（官方 47.4），9pt 18 位证件号宽 75.6pt（官方 74.8），中文仍为 1em 等宽。
+# 官方整表（含表头、页眉页脚）统一用 STSong-Light；本机没有该内置字体，
+# 统一用「华文宋体 STSong」近似：中文仍 1em 等宽，数字是比例宽度（8pt
+# 「202605-202605」宽 47.0pt，官方 47.4；9pt 18 位证件号 75.6pt，官方 74.8）。
+# 不用宋体（SimSun）：它把 ASCII 一律按半字宽导出，数字比官方宽约 10%~13%，
+# 账目年月会顶满单元格。
+FONT = "STSong"
 FONT_DATA = "STSong"
 # 金额列右对齐时 WPS 几乎贴住右边框（约 0.8pt），官方原版留白 5pt；自定义数字格式
 # 末尾加两个引号空格（每个约 2pt）把数字向左推 4pt，落点约 4.8pt，与官方一致。
@@ -125,9 +126,10 @@ def build_header(ws):
 def build_data_rows(ws, first_row=6, count=12):
     for r in range(first_row, first_row + count):
         for col in COLS:
-            # 官方原版「证件号码」「账目年月」两列数据顶端对齐（文字贴单元格上沿），
-            # 其余列垂直居中；字体统一用 STSong 复现官方的数字宽度。
-            vertical = "top" if col in "CG" else "center"
+            # 数据行全部垂直居中（不再把证件号码/账目年月单独顶到上沿——那样
+            # 在 Chrome/WPS 里看数字贴着上边框，已按用户要求改回居中）；
+            # 字体统一用 STSong 复现官方的数字宽度。
+            vertical = "center"
             if col == "A":
                 style(ws, f"{col}{r}", None, size=9, align="center",
                       valign=vertical, font_name=FONT_DATA)

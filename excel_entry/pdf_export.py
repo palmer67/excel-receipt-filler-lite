@@ -6,17 +6,42 @@ from pathlib import Path
 import shutil
 import tempfile
 
-# 官方社保明细 PDF 的表格线为 0.5pt 黑色描边；WPS/Excel 把工作簿的 hair 边框
-# 导出成 PDF 线宽 0（设备最细线），在屏幕/打印上明显偏细偏淡，转换后统一改写。
+# 官方社保明细 PDF 的表格线为 0.5pt 黑色实线；WPS 导出边框有两种形式：
+# ① hair 边框 → `0 w` 设备最细描边（墨宽约 0.02pt，几乎看不见）；
+# ② thin 边框 → 约 0.96pt 厚的黑色填充矩形（`x y w h re f*`），Chrome 等查看器里
+#    明显比原版粗一圈。
+# 两种都在导出后统一改写成 0.5pt：描边改线宽操作符，填充矩形按中心线收缩厚度。
 HAIRLINE_PDF_WIDTH_PT = 0.5
 _ZERO_WIDTH_RE = re.compile(rb"(?<![\d.])0(?:\.0+)?([ \t\r\n]+)w(?![A-Za-z])")
+_FILL_RECT_RE = re.compile(
+    rb"(?<![\d.])(-?\d+(?:\.\d+)?)([ \t]+)(-?\d+(?:\.\d+)?)([ \t]+)"
+    rb"(-?\d+(?:\.\d+)?)([ \t]+)(-?\d+(?:\.\d+)?)([ \t]+)re([ \t\r\n]*)(f\*?)(?![A-Za-z])")
+
+
+def _number(value: float) -> bytes:
+    text = f"{value:.4f}".rstrip("0").rstrip(".")
+    return (text if text not in ("", "-0") else "0").encode("ascii")
+
+
+def _shrink_fill_rect(match, width: float) -> bytes:
+    """把细长填充矩形（WPS 导出的 thin 边框线）厚度改成 width，中心线不动。"""
+    x, y, w, h = (float(match.group(i)) for i in (1, 3, 5, 7))
+    if w <= 2.0 and w > width and h > w * 1.5:      # 竖线：厚度在宽
+        return (b"".join((_number(x + (w - width) / 2), b" ", _number(y), b" ",
+                          _number(width), b" ", _number(h), match.group(8), b"re",
+                          match.group(9), match.group(10))))
+    if h <= 2.0 and h > width and w > h * 1.5:      # 横线：厚度在高
+        return (b"".join((_number(x), b" ", _number(y + (h - width) / 2), b" ",
+                          _number(w), b" ", _number(width), match.group(8), b"re",
+                          match.group(9), match.group(10))))
+    return match.group(0)
 
 
 def normalize_hairline_strokes(pdf_path, width: float = HAIRLINE_PDF_WIDTH_PT) -> bool:
-    """把 PDF 内容流里的 0 线宽描边（hair 边框）改写为指定 pt 线宽。
+    """把 PDF 表格线统一改成官方 0.5pt 细线。
 
-    WPS 把 Excel 的 hair 边框导出为 `0 w`（设备最细线），渲染墨宽只有约 0.02pt，
-    与官方 0.5pt 细线差距明显。仅替换线宽操作符，不动路径、文字与其它描边。
+    处理 WPS 导出的两种边框：0 线宽描边（`0 w`）与 0.96pt 厚的填充矩形（`re f*`），
+    只动线宽/线厚，不碰路径位置、文字与其它填充；两次调用幂等。
     返回是否发生了改写；PDF 无法打开或没有需要修正的内容时保持原文件不变。
     """
     try:
@@ -36,7 +61,9 @@ def normalize_hairline_strokes(pdf_path, width: float = HAIRLINE_PDF_WIDTH_PT) -
                 data = document.xref_stream(xref)
                 updated, count = _ZERO_WIDTH_RE.subn(
                     lambda match: number + match.group(1) + b"w", data)
-                if count and updated != data:
+                updated, rect_count = _FILL_RECT_RE.subn(
+                    lambda match: _shrink_fill_rect(match, width), updated)
+                if (count or rect_count) and updated != data:
                     document.update_stream(xref, updated)
                     changed = True
         if not changed:

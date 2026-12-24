@@ -91,8 +91,8 @@ def test_detail_template_first_page_header_matches_official_positions():
     book.close()
 
 
-def test_detail_template_data_fonts_and_top_alignment_match_official():
-    """数据区用 STSong（数字比例宽度与官方 STSong-Light 一致）；证件号码/账目年月顶端对齐。"""
+def test_detail_template_data_fonts_and_centered_alignment():
+    """整表（表头+数据）统一用 STSong（数字比例宽度与官方 STSong-Light 一致），数据行全部垂直居中。"""
     for name in ("医保缴费明细", "生育缴费明细"):
         config, workbook_path = load_template(ROOT / "templates" / f"{name}.json")
         # STSong 9pt 的 18 位证件号实测 75.6pt、17 位+X 76.5~77.7pt，usable 82 保证不再被缩到 8.25
@@ -103,8 +103,8 @@ def test_detail_template_data_fonts_and_top_alignment_match_official():
             for col in "ABCDEFGHIJKL":
                 cell = sheet[f"{col}6"]
                 assert cell.font.name == "STSong", (name, sheet_name, col)
-                expected_vertical = "top" if col in "CG" else "center"
-                assert cell.alignment.vertical == expected_vertical, (name, sheet_name, col)
+                # 账目年月/证件号码也曾改成顶端对齐，会贴住上边框，现统一居中
+                assert cell.alignment.vertical == "center", (name, sheet_name, col)
             # 字号保持原样：序号/中文列 9pt，费款所属期/账目年月/金额列 8pt
             assert sheet["A6"].font.sz == 9 and sheet["B6"].font.sz == 9 and sheet["C6"].font.sz == 9
             assert sheet["F6"].font.sz == 8 and sheet["G6"].font.sz == 8 and sheet["I6"].font.sz == 8
@@ -114,8 +114,13 @@ def test_detail_template_data_fonts_and_top_alignment_match_official():
             # 金额列数字格式尾部带两个空格占位，右对齐时与右边框留约 4.8pt（官方 5pt）
             assert sheet["H6"].number_format == '#,##0.00"  "' and sheet["I6"].number_format == '#,##0.00"  "'
             assert sheet["I18"].number_format == '#,##0.00"  "' and sheet["L18"].number_format == '#,##0.00"  "'
-            # 表头中文保持宋体（与原版字形一致，不含数字，宽度无差异）
-            assert sheet["C4"].font.name == "宋体" and sheet["G4"].font.name == "宋体"
+            # 表头与页眉同样用 STSong（官方整表都是 STSong-Light，宋体表头显得更粗更大）
+            assert sheet["C4"].font.name == "STSong" and sheet["G4"].font.name == "STSong"
+            assert sheet["I4"].font.name == "STSong" and sheet["I5"].font.name == "STSong"
+            assert sheet["A3"].font.name == "STSong" and sheet["E3"].font.name == "STSong"
+            assert sheet["F19"].font.name == "STSong"
+            if sheet_name == "首页":
+                assert sheet["F2"].font.name == "STSong"
         # 官方医保 / 生育明细纸型为 750×595pt（264.6×210mm），会裁掉 A4 左右多出的边距
         assert config["pdf_page"] == {"width_pt": 750, "height_pt": 595}
         book.close()
@@ -311,16 +316,24 @@ def test_wps_zero_width_hairline_stroke_rewritten_to_half_point(tmp_path):
     page.draw_line(pymupdf.Point(20, 20), pymupdf.Point(180, 20), color=(0, 0, 0), width=1)
     xref = page.get_contents()[0]
     doc.update_stream(xref, doc.xref_stream(xref) + b"\nq 0 w 20 60 m 180 60 l S Q\n")
+    # WPS 的 thin 边框：0.96pt 厚的填充矩形（横线由宽而薄的 re f* 画成）
+    doc.update_stream(xref, doc.xref_stream(xref) + b"\nq 0 0 0 rg 20 70 160 0.96 re f* Q\n")
     doc.save(path)
     doc.close()
 
     assert normalize_hairline_strokes(path) is True
     doc = pymupdf.open(path)
-    widths = [round(item.get("width") or 0, 3) for item in doc[0].get_drawings()]
+    strokes = [round(item.get("width") or 0, 3) for item in doc[0].get_drawings()
+               if item.get("width") is not None]
+    fills = [item["rect"] for item in doc[0].get_drawings() if item.get("width") is None]
     content = doc[0].read_contents()
     doc.close()
-    assert widths == [1.0, 0.5]
+    assert strokes == [1.0, 0.5]
     assert b"0.5 w" in content
+    # 填充矩形线厚收缩到 0.5pt，中心线不动（PDF 坐标 y 向上：100 - 70.48 = 29.52）
+    assert len(fills) == 1 and round(fills[0].height, 3) == 0.5
+    assert round((fills[0].y0 + fills[0].y1) / 2, 3) == 29.52
+    assert round(fills[0].width, 2) == 160.0
     # 再次处理不应重复改写；不存在的文件保持安静
     assert normalize_hairline_strokes(path) is False
     assert normalize_hairline_strokes(tmp_path / "missing.pdf") is False
