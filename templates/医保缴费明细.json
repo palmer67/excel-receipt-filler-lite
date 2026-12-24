@@ -6,6 +6,10 @@
     "first": "首页",
     "next": "续页"
   },
+  "import_defaults": {
+    "header_row": 6,
+    "first_row": 8
+  },
   "fields": {
     "单位编号": "A3",
     "单位名称": "E3",

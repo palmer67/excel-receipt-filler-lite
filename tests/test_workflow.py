@@ -250,6 +250,54 @@ def test_bundled_template_configuration_is_copied_once_to_user_directory(tmp_pat
     assert json.loads((bundled / "汇入.json").read_text(encoding="utf-8")) == bundled_config
 
 
+def test_bundled_template_refreshes_when_shipped_definition_changes(tmp_path):
+    from excel_entry.app import persist_bundled_template
+
+    bundled = tmp_path / "bundle" / "templates"
+    bundled.mkdir(parents=True)
+    book = Workbook()
+    book.save(bundled / "明细.xlsx")
+    book.close()
+    source = bundled / "明细.json"
+    source.write_text(json.dumps({"name": "明细", "workbook": "明细.xlsx",
+                                  "mappings": {"人员姓名": "列3"}}, ensure_ascii=False), encoding="utf-8")
+    user_templates = tmp_path / "local" / "templates"
+
+    persisted = persist_bundled_template(source, user_templates)
+    # 用户在本机改过映射，源定义未变时保留
+    local = json.loads(persisted.read_text(encoding="utf-8"))
+    local["mappings"]["人员姓名"] = "列9"
+    persisted.write_text(json.dumps(local, ensure_ascii=False), encoding="utf-8")
+    persist_bundled_template(source, user_templates)
+    assert json.loads(persisted.read_text(encoding="utf-8"))["mappings"]["人员姓名"] == "列9"
+
+    # 随程序定义升级后刷新本地副本，预置映射与导入默认值随更新下发
+    source.write_text(json.dumps({"name": "明细", "workbook": "明细.xlsx",
+                                  "mappings": {"人员姓名": "人员姓名"},
+                                  "import_defaults": {"header_row": 6, "first_row": 8}}, ensure_ascii=False),
+                      encoding="utf-8")
+    persist_bundled_template(source, user_templates)
+    refreshed = json.loads(persisted.read_text(encoding="utf-8"))
+    assert refreshed["mappings"]["人员姓名"] == "人员姓名"
+    assert refreshed["import_defaults"] == {"header_row": 6, "first_row": 8}
+
+
+def test_both_detail_presets_persist_to_distinct_bundled_directories(tmp_path):
+    from excel_entry.app import persist_bundled_template
+
+    bundled = Path(__file__).resolve().parents[1] / "templates"
+    user_templates = tmp_path / "local" / "templates"
+    medical = persist_bundled_template(bundled / "医保缴费明细.json", user_templates)
+    maternity = persist_bundled_template(bundled / "生育缴费明细.json", user_templates)
+
+    assert medical != maternity
+    assert medical.parent.name == "医保缴费明细" and maternity.parent.name == "生育缴费明细"
+    assert (medical.parent / "医保缴费明细.xlsx").is_file()
+    assert (maternity.parent / "生育缴费明细.xlsx").is_file()
+    assert json.loads(medical.read_text(encoding="utf-8"))["name"] == "医保缴费明细"
+    assert json.loads(maternity.read_text(encoding="utf-8"))["name"] == "生育缴费明细"
+
+
 def test_plain_template_manual_field_configuration_exports_values(tmp_path):
     from excel_entry.template_import import import_template
 
@@ -1181,6 +1229,46 @@ def test_reset_batch_clears_records_imported_and_pending_filter():
     assert closed == [True]
     assert dummy.refreshed is True
     assert "已清空当前批次" in dummy.status.value
+
+
+def test_import_range_prefill_prefers_remembered_then_template_defaults_then_guess():
+    from excel_entry.app import resolve_import_range
+
+    info = {"rows": 40, "last_data_row": 36, "preview": [["标题"], ["", "", "a"], ["x", "y"], ["1", "2"]]}
+    medical_defaults = {"header_row": 6, "first_row": 8}
+    maternity_defaults = {"header_row": 4, "first_row": 6}
+
+    assert resolve_import_range(info, medical_defaults) == (6, 8, 36, "defaults")
+    assert resolve_import_range(info, maternity_defaults) == (4, 6, 36, "defaults")
+    remembered = {"header_row": 5, "first_row": 7, "last_row": 30}
+    assert resolve_import_range(info, medical_defaults, remembered) == (5, 7, 30, "remembered")
+    # 记住的末行超出当前工作表时退回本表最后一条数据行，表头与首行仍沿用
+    stale = {"header_row": 5, "first_row": 7, "last_row": 99}
+    assert resolve_import_range(info, medical_defaults, stale) == (5, 7, 36, "remembered")
+    # 记住的表头/首行非法时降级到模板预置
+    assert resolve_import_range(info, medical_defaults, {"header_row": 8, "first_row": 8}) == (6, 8, 36, "defaults")
+    # 无预置也无记忆时沿用原自动猜测：非空最多的预览行作表头
+    assert resolve_import_range(info) == (3, 4, 36, "guess")
+
+
+def test_remember_import_range_is_per_template_and_does_not_mutate_input():
+    from excel_entry.app import remembered_import_range, remember_import_range
+
+    settings = {"filename_pattern": "{序号}"}
+    updated = remember_import_range(settings, "医保缴费明细", 6, 8, 36)
+    updated = remember_import_range(updated, "生育缴费明细", 4, 6, 33)
+
+    assert settings == {"filename_pattern": "{序号}"}
+    assert updated["filename_pattern"] == "{序号}"
+    assert updated["import_ranges"] == {
+        "医保缴费明细": {"header_row": 6, "first_row": 8, "last_row": 36},
+        "生育缴费明细": {"header_row": 4, "first_row": 6, "last_row": 33},
+    }
+    assert remembered_import_range(updated, "生育缴费明细") == {
+        "header_row": 4, "first_row": 6, "last_row": 33}
+    assert remembered_import_range(updated, "未配置模板") is None
+    assert remembered_import_range({}, "医保缴费明细") is None
+    assert remembered_import_range(updated, "") is None
 
 
 def test_detail_total_row_is_auto_skipped_and_not_counted():

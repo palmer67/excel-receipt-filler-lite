@@ -42,6 +42,63 @@ def test_detail_template_uses_detail_section_without_layout():
     assert workbook.is_file() and workbook.suffix == ".xlsx"
 
 
+def test_medical_and_maternity_detail_presets_are_independent():
+    medical, medical_book = load_template(ROOT / "templates" / "医保缴费明细.json")
+    maternity, maternity_book = load_template(ROOT / "templates" / "生育缴费明细.json")
+
+    assert medical["name"] == "医保缴费明细" and maternity["name"] == "生育缴费明细"
+    assert medical_book.name == "医保缴费明细.xlsx" and maternity_book.name == "生育缴费明细.xlsx"
+    assert medical_book.is_file() and maternity_book.is_file()
+    assert medical_book.read_bytes() == maternity_book.read_bytes()
+
+    assert medical["mappings"] == {
+        **maternity["mappings"],
+        "人员姓名": "人员姓名", "证件号码": "证件号码", "个人实缴金额": "列13",
+    }
+    assert maternity["mappings"]["人员姓名"] == "列3"
+    assert maternity["mappings"]["证件号码"] == "列5"
+    assert maternity["mappings"]["个人实缴金额"] == "列12"
+    assert medical["import_defaults"] == {"header_row": 6, "first_row": 8}
+    assert maternity["import_defaults"] == {"header_row": 4, "first_row": 6}
+    # 除名称、工作簿文件名、三处映射和首次导入默认值外，其余配置完全一致
+    for key in set(medical) | set(maternity):
+        if key in ("name", "workbook", "mappings", "import_defaults"):
+            continue
+        assert medical.get(key) == maternity.get(key), key
+
+
+def test_maternity_preset_reads_mapped_columns_end_to_end(tmp_path):
+    config, template_path = load_template(ROOT / "templates" / "生育缴费明细.json")
+    records = [
+        Record({"列1": Value("1", "合成资料"), "列3": Value("测试甲", "合成资料"),
+                "列5": Value("35050019900101001X", "合成资料"), "人员类型": Value("职工在职", "合成资料"),
+                "险种类型": Value("生育保险", "合成资料"), "费款所属\n期": Value("202605", "合成资料"),
+                "账目年月": Value("202605-202605", "合成资料"), "单位缴费基数": Value("4433", "合成资料"),
+                "职工基本医疗保险缴费": Value("22.17", "合成资料"), "列12": Value("5.50", "合成资料"),
+                "缴费总金额": Value("27.67", "合成资料"), "划拨金额": Value("0", "合成资料")}),
+        Record({"列1": Value("合计：", "合成资料"), "人员类型": Value("职工在职", "合成资料"),
+                "缴费总金额": Value("99999", "合成资料")}),
+    ]
+    rows = detail_workbook.detail_rows(records, config, {})
+    destination = tmp_path / "生育缴费明细.xlsx"
+    summary = detail_workbook.build_detail_workbook(
+        rows, config, template_path, destination, {"打印日期": "2026年05月05日"})
+    assert summary["rows"] == 1 and summary["pages"] == 1
+    assert summary["totals"] == {
+        "单位实缴金额": "22.17", "个人实缴金额": "5.50",
+        "缴费总金额": "27.67", "划拨金额": "0.00"}
+    book = load_workbook(destination)
+    sheet = book["第1页"]
+    assert sheet["B6"].value == "测试甲"
+    assert sheet["C6"].value == "35050019900101001X"
+    assert float(sheet["I6"].value) == 22.17
+    assert float(sheet["J6"].value) == 5.5
+    assert sheet["A7"].value == "合计："
+    assert float(sheet["I7"].value) == 22.17
+    assert float(sheet["J7"].value) == 5.5
+    book.close()
+
+
 def test_build_detail_workbook_paginates_totals_and_page_numbers(tmp_path):
     config, template_path = detail_config()
     rows = detail_workbook.detail_rows(sample_records(), config, {})

@@ -207,6 +207,74 @@ def keep_page_imports(imported):
     return {key for key in imported if "|" not in key}
 
 
+IMPORT_RANGES_KEY = "import_ranges"
+
+
+def template_import_key(config):
+    """按模板记忆导入参数的键：模板显示名（如 医保缴费明细 / 生育缴费明细）。"""
+    if not isinstance(config, dict):
+        return ""
+    return str(config.get("name") or "").strip()
+
+
+def remembered_import_range(settings, template_key):
+    ranges = settings.get(IMPORT_RANGES_KEY) if isinstance(settings, dict) else None
+    if not template_key or not isinstance(ranges, dict):
+        return None
+    entry = ranges.get(template_key)
+    return entry if isinstance(entry, dict) else None
+
+
+def remember_import_range(settings, template_key, header_row, first_row, last_row):
+    """返回记录该模板最近一次成功导入参数后的新 settings，不修改入参。"""
+    updated = dict(settings) if isinstance(settings, dict) else {}
+    ranges = updated.get(IMPORT_RANGES_KEY)
+    ranges = dict(ranges) if isinstance(ranges, dict) else {}
+    if template_key:
+        ranges[template_key] = {
+            "header_row": int(header_row),
+            "first_row": int(first_row),
+            "last_row": int(last_row),
+        }
+    updated[IMPORT_RANGES_KEY] = ranges
+    return updated
+
+
+def _positive_row(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def resolve_import_range(info, defaults=None, remembered=None):
+    """决定导入对话框的初始 表头行/首行/末行：上次成功导入 > 模板预置 > 自动猜测。
+
+    返回 (header_row, first_row, last_row, source)，source 为 remembered/defaults/guess。
+    记住的末行超出当前工作表时退回本表最后一条数据行；表头/首行非法时继续降级。
+    """
+    rows = int(info.get("rows") or 0)
+    last_data = int(info.get("last_data_row") or 0)
+
+    def candidate(entry, source):
+        if not isinstance(entry, dict):
+            return None
+        header, first, last = entry.get("header_row"), entry.get("first_row"), entry.get("last_row")
+        if not (_positive_row(header) and _positive_row(first)):
+            return None
+        if not (1 <= header < first <= rows):
+            return None
+        if not (_positive_row(last) and first <= last <= rows):
+            last = last_data if first <= last_data <= rows else first
+        return header, first, last, source
+
+    for entry, source in ((remembered, "remembered"), (defaults, "defaults")):
+        resolved = candidate(entry, source)
+        if resolved:
+            return resolved
+    preview = info.get("preview") or []
+    candidates = [(sum(bool(v) for v in row), i) for i, row in enumerate(preview, 1)]
+    guess = max(candidates, key=lambda item: item[0])[1] if candidates else 1
+    return guess, guess + 1, last_data, "guess"
+
+
 def detail_mapping_config(config, mappings, required):
     """明细模板保存字段对应：只改 mappings / required，detail/fields 等版式配置原样保留。"""
     updated = deepcopy(config)
@@ -219,16 +287,27 @@ def detail_mapping_config(config, mappings, required):
 def persist_bundled_template(source_path, user_template_root):
     source_path = Path(source_path)
     user_template_root = Path(user_template_root)
-    source_config = json.loads(source_path.read_text(encoding="utf-8"))
+    source_bytes = source_path.read_bytes()
+    source_config = json.loads(source_bytes.decode("utf-8"))
     target_directory = user_template_root / "bundled" / source_path.stem
     target_directory.mkdir(parents=True, exist_ok=True)
     target_config = target_directory / source_path.name
-    if not target_config.exists():
+    # 只有随程序提供的定义发生变化（升级）时才覆盖本地副本；
+    # 源文件没变就保留用户通过界面保存的修改。
+    digest = hashlib.sha1(source_bytes).hexdigest()
+    marker = target_directory / ".bundled-sha1"
+    try:
+        previous = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        previous = ""
+    if not target_config.exists() or previous != digest:
         shutil.copy2(source_path, target_config)
-    if source_config.get("workbook"):
-        target_workbook = target_directory / source_config["workbook"]
-        if not target_workbook.exists():
-            shutil.copy2(source_path.parent / source_config["workbook"], target_workbook)
+        if source_config.get("workbook"):
+            shutil.copy2(source_path.parent / source_config["workbook"], target_directory / source_config["workbook"])
+        try:
+            marker.write_text(digest, encoding="utf-8")
+        except OSError:
+            pass
     return target_config
 
 
@@ -794,6 +873,11 @@ class App(tk.Tk):
             return
         if not self.claim_dialog("import_preview", "导入客户明细"):
             return
+        template_index = self.current_template()
+        template_config = self.templates[template_index][0] if template_index is not None else {}
+        template_key = template_import_key(template_config)
+        import_defaults = template_config.get("import_defaults") if isinstance(template_config, dict) else None
+        remembered = remembered_import_range(load_settings(), template_key)
         dialog = tk.Toplevel(self)
         self.track_dialog("import_preview", dialog)
         apply_window_theme(dialog)
@@ -829,6 +913,10 @@ class App(tk.Tk):
         duplicate_hint = tk.StringVar()
         ttk.Label(dialog, textvariable=duplicate_hint, foreground=WARNING_TEXT,
                   wraplength=1100, justify="left").pack(anchor="w", padx=14)
+        range_hint = tk.StringVar()
+        range_hint_label = tk.Label(dialog, textvariable=range_hint, bg=WINDOW_BG, fg=MUTED,
+                                    wraplength=1140, justify="left", anchor="w")
+        range_hint_label.pack(anchor="w", padx=14)
         append_hint = tk.StringVar(value=imported_batch_hint(len(self.records)))
         append_hint_label = tk.Label(dialog, textvariable=append_hint, bg=WINDOW_BG, fg=MUTED,
                                      wraplength=1140, justify="left", anchor="w")
@@ -853,11 +941,16 @@ class App(tk.Tk):
                 preview.insert("", "end", values=(row_number, *(values + [""] * (max_columns - len(values)))))
         def update_preview(*args):
             info = metadata[selected_sheet.get()]
-            candidates = [(sum(bool(v) for v in row), i) for i, row in enumerate(info["preview"], 1)]
-            guess = max(candidates, key=lambda item: item[0])[1] if candidates else 1
-            header.set(str(guess))
-            start.set(str(guess + 1))
-            end.set(str(info["last_data_row"]))
+            header_row, first_row, last_row, source = resolve_import_range(info, import_defaults, remembered)
+            labels = {
+                "remembered": "已预填该模板上次成功导入的参数",
+                "defaults": "已按模板预置预填首次默认值",
+                "guess": "已按表头预览自动猜测",
+            }
+            range_hint.set(f"{labels[source]}：表头第 {header_row} 行，数据第 {first_row}–{last_row} 行（仍可修改）。")
+            header.set(str(header_row))
+            start.set(str(first_row))
+            end.set(str(last_row))
             refresh_preview()
             update_summary()
         combo.bind("<<ComboboxSelected>>", update_preview)
@@ -917,6 +1010,12 @@ class App(tk.Tk):
             def complete(records):
                 self.records.extend(records)
                 self.imported.add(key)
+                if records and template_key:
+                    try:
+                        save_settings(remember_import_range(
+                            load_settings(), template_key, params[1], params[2], params[3]))
+                    except Exception:
+                        logging.exception("failed to remember import range")
                 self.refresh_records()
                 index = self.current_template()
                 confirmed = bool(index is not None
