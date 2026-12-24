@@ -139,7 +139,7 @@ def test_build_detail_workbook_paginates_totals_and_page_numbers(tmp_path):
     assert "99999" not in {str(cell.value) for ws in book.worksheets for row in ws.iter_rows()
                            for cell in row if cell.value is not None}
     for ws in book.worksheets:
-        assert ws.oddFooter.right.text == "内部整理版（无章）  "
+        assert not (ws.oddFooter.right.text or "").strip()
         assert ws._images == []
     assert first.print_area.split("!")[-1].replace("$", "") == "A1:L20"
     assert last.print_area.split("!")[-1].replace("$", "") == "A1:L14"

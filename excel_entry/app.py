@@ -298,8 +298,13 @@ def persist_bundled_template(source_path, user_template_root):
     target_directory.mkdir(parents=True, exist_ok=True)
     target_config = target_directory / source_path.name
     # 只有随程序提供的定义发生变化（升级）时才覆盖本地副本；
-    # 源文件没变就保留用户通过界面保存的修改。
-    digest = hashlib.sha1(source_bytes).hexdigest()
+    # 源文件没变就保留用户通过界面保存的修改。摘要同时包含 JSON 与工作簿。
+    hasher = hashlib.sha1(source_bytes)
+    source_workbook = source_path.parent / source_config["workbook"] if source_config.get("workbook") else None
+    if source_workbook is not None and source_workbook.is_file():
+        hasher.update(b"\0workbook\0")
+        hasher.update(source_workbook.read_bytes())
+    digest = hasher.hexdigest()
     marker = target_directory / ".bundled-sha1"
     try:
         previous = marker.read_text(encoding="utf-8").strip()

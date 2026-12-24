@@ -282,6 +282,31 @@ def test_bundled_template_refreshes_when_shipped_definition_changes(tmp_path):
     assert refreshed["import_defaults"] == {"header_row": 6, "first_row": 8}
 
 
+def test_bundled_template_refreshes_when_shipped_workbook_changes(tmp_path):
+    from excel_entry.app import persist_bundled_template
+
+    bundled = tmp_path / "bundle" / "templates"
+    bundled.mkdir(parents=True)
+    book = Workbook()
+    book.active["A1"] = "旧版页脚"
+    book.save(bundled / "明细.xlsx")
+    book.close()
+    source = bundled / "明细.json"
+    source.write_text(json.dumps({"name": "明细", "workbook": "明细.xlsx"}, ensure_ascii=False), encoding="utf-8")
+    user_templates = tmp_path / "local" / "templates"
+
+    persisted = persist_bundled_template(source, user_templates)
+    local_book = persisted.parent / "明细.xlsx"
+    assert load_workbook(local_book).active["A1"].value == "旧版页脚"
+
+    book = Workbook()
+    book.active["A1"] = "新版无水印"
+    book.save(bundled / "明细.xlsx")
+    book.close()
+    persist_bundled_template(source, user_templates)
+    assert load_workbook(local_book).active["A1"].value == "新版无水印"
+
+
 def test_both_detail_presets_persist_to_distinct_bundled_directories(tmp_path):
     from excel_entry.app import persist_bundled_template
 

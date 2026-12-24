@@ -86,11 +86,6 @@ def setup_page(ws, rows, params):
         top=0.0, bottom=0.0, header=0.0, footer=params["footer_margin_in"],
     )
     ws.print_area = f"A1:L{rows}"
-    # 页脚右对齐标注：WPS 右对齐会按右边距内缩约 4pt，用两个尾随空格抵消。
-    ws.oddFooter.right.text = "内部整理版（无章）  "
-    ws.oddFooter.right.size = 7
-    ws.oddFooter.right.font = "宋体"
-    ws.oddFooter.right.color = "737373"
 
 
 def set_columns(ws, params):
