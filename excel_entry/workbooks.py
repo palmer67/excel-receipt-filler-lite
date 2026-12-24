@@ -303,6 +303,14 @@ def create_receipt_template(directory: Path, direction: str):
 
 def load_template(path: Path):
     config = json.loads(path.read_text(encoding="utf-8"))
+    if config.get("kind") == "detail":
+        layout = config.get("layout") or {}
+        for key in ("page_width", "page_height", "column_bounds", "columns"):
+            if key not in layout:
+                raise ValueError(f"明细表模板缺少 layout.{key}")
+        if len(layout["column_bounds"]) != len(layout["columns"]) + 1:
+            raise ValueError("明细表模板 column_bounds 应比 columns 多一个")
+        return config, path.resolve()
     book_path = (path.parent / config["workbook"]).resolve()
     if not book_path.is_file():
         raise ValueError("模板 Excel 不存在")

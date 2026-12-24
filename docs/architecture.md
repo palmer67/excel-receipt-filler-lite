@@ -13,6 +13,7 @@
 | `template_import.py` | 导入手绘 xlsx 模板、占位符解析、DrawingML 形状检测 |
 | `recognition.py` | 图片 / PDF 本地 OCR（PaddleOCR） |
 | `pdf_export.py` | WPS 表格 COM 转 PDF |
+| `detail_export.py` | 明细表模板（kind=detail）整批分页绘制 PDF + 数据核对 XLSX，坐标来自模板 JSON 的 layout，不经 WPS |
 | `batch_manifest.py` | 批次清单（来源行号、模板哈希、失败原因、金额合计） |
 | `editors.py` | 模板校正窗口 |
 | `theme.py` / `ui_kit.py` | 浅色主题 token 与自绘控件（按钮、菜单、下拉框） |

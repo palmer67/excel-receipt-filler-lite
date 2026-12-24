@@ -153,11 +153,12 @@ def persist_bundled_template(source_path, user_template_root):
     target_directory = user_template_root / "bundled" / source_path.stem
     target_directory.mkdir(parents=True, exist_ok=True)
     target_config = target_directory / source_path.name
-    target_workbook = target_directory / source_config["workbook"]
     if not target_config.exists():
         shutil.copy2(source_path, target_config)
-    if not target_workbook.exists():
-        shutil.copy2(source_path.parent / source_config["workbook"], target_workbook)
+    if source_config.get("kind") != "detail":
+        target_workbook = target_directory / source_config["workbook"]
+        if not target_workbook.exists():
+            shutil.copy2(source_path.parent / source_config["workbook"], target_workbook)
     return target_config
 
 
@@ -223,7 +224,7 @@ class App(tk.Tk):
         self.template_paths: list[Path] = []
         self.templates = []
         self.template_index = -1
-        self.common = {name: "" for name in ("本方户名", "本方账号", "本方开户行", "本方开户行号")}
+        self.common = {name: "" for name in ("本方户名", "本方账号", "本方开户行", "本方开户行号", "单位编号", "单位名称", "打印日期")}
         self.recognizer = Recognizer()
         self.ocr = ocr_available()
         self.events = queue.Queue()
@@ -925,10 +926,11 @@ class App(tk.Tk):
         folder.mkdir(parents=True, exist_ok=True)
         target_json = folder / "template.json"
         shutil.copy2(path, target_json)
-        shutil.copy2(book_path, folder / book_path.name)
-        data = json.loads(target_json.read_text(encoding="utf-8"))
-        data["workbook"] = book_path.name
-        target_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        if config.get("kind") != "detail":
+            shutil.copy2(book_path, folder / book_path.name)
+            data = json.loads(target_json.read_text(encoding="utf-8"))
+            data["workbook"] = book_path.name
+            target_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         self._load_template(target_json)
         return target_json
 
@@ -1807,7 +1809,27 @@ class App(tk.Tk):
             results = []
             result_by_id = {}
             cancelled = 0
+            detail_jobs = [(i, r, t) for i, r, t in jobs if t and t[0].get("kind") == "detail"]
+            if detail_jobs:
+                # 明细表整批排成一份多页 PDF（附数据核对 XLSX），不逐条导出。
+                progress("导出明细表")
+                try:
+                    from .detail_export import export_detail
+                    xlsx_path, pdf_path = export_detail(
+                        [r for _, r, _ in detail_jobs], detail_jobs[0][2][0],
+                        Path(directory), common)
+                    for _, record, _ in detail_jobs:
+                        result = (record.id, str(xlsx_path), "", str(pdf_path))
+                        results.append(result)
+                        result_by_id[record.id] = result
+                except Exception as exc:
+                    for _, record, _ in detail_jobs:
+                        result = (record.id, "", str(exc), "")
+                        results.append(result)
+                        result_by_id[record.id] = result
             for index, record, template in jobs:
+                if template and template[0].get("kind") == "detail":
+                    continue
                 if self.cancel_event.is_set():
                     cancelled = len(jobs) - len(results)
                     break
@@ -1818,16 +1840,16 @@ class App(tk.Tk):
                     else:
                         path = export_record(record, template[0], template[1], Path(directory), common, index,
                                              pattern=self.filename_pattern)
-                    result = (record.id, str(path), "")
+                    result = (record.id, str(path), "", "")
                 except Exception as exc:
-                    result = (record.id, "", str(exc))
+                    result = (record.id, "", str(exc), "")
                 results.append(result)
                 result_by_id[record.id] = result
             manifest_items = []
             for item in manifest_snapshots:
                 record = item["record"]
                 if record.id in result_by_id:
-                    _, output, error = result_by_id[record.id]
+                    _, output, error = result_by_id[record.id][:3]
                     state = "成功" if output else "失败"
                     reason = error
                 elif record.id in dict(blocked):
@@ -1838,8 +1860,8 @@ class App(tk.Tk):
                     state, reason, output = "已跳过", "已导出或本次重试未选择", record.output
                 manifest_items.append({**item, "status": state, "reason": reason,
                                        "output": output,
-                                       "pdf_status": "成功" if record.pdf_output else "失败" if record.pdf_error else "未导出",
-                                       "pdf_output": record.pdf_output})
+                                       "pdf_status": "成功" if (result_by_id.get(record.id, ("", "", "", ""))[3] or record.pdf_output) else "失败" if record.pdf_error else "未导出",
+                                       "pdf_output": result_by_id.get(record.id, ("", "", "", ""))[3] or record.pdf_output})
             try:
                 manifest = str(build_batch_manifest(manifest_items, Path(directory)))
             except Exception as exc:
@@ -1848,8 +1870,10 @@ class App(tk.Tk):
         def complete(result):
             results, manifest, cancelled = result
             by_id = {record.id: record for record in self.records}
-            for id_, output, error in results:
+            for id_, output, error, *pdf in results:
                 by_id[id_].output, by_id[id_].error = output, error
+                if pdf and pdf[0]:
+                    by_id[id_].pdf_output, by_id[id_].pdf_error = pdf[0], ""
             successful = sum(bool(output) for _, output, _ in results)
             failed = len(results) - successful
             self.refresh_records()
@@ -1857,7 +1881,7 @@ class App(tk.Tk):
             tail = f"；已取消 {cancelled} 条未处理" if cancelled else ""
             self.status.set(f"导出成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}。输出：{directory}{manifest_text}")
             details = {}
-            for _, _, error in results:
+            for _, _, error, *_ in results:
                 if error:
                     details[error] = details.get(error, 0) + 1
             details.update({reason: details.get(reason, 0) + sum(item_reason == reason for _, item_reason in blocked)
