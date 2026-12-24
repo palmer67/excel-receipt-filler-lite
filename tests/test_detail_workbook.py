@@ -352,6 +352,9 @@ def social_rows(count):
     return rows
 
 
+# 右侧标签在 K 列内向右微移，对齐官方 x≈609（WPS 会裁掉普通前导空格，用 en/thin space）
+SOCIAL_SHIFT = "\u2002\u2009"
+
 SOCIAL_META = {
     "单位名称": "合成公司", "社保编码": "202101062439", "经办日期": "2026年06月03日",
     "文件检验码": "ABC123", "缴费期间": "2026年05月至2026年05月",
@@ -402,9 +405,9 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert first["A3"].value == "文件检验码：ABC123"
     # 公共字段：首页与续页同一坐标
     assert first["A7"].value == "社保编码：202101062439"
-    assert first["K7"].value == " 经办日期：2026年06月03日"
+    assert first["K7"].value == SOCIAL_SHIFT + "经办日期：2026年06月03日"
     assert first["A8"].value == "单位名称：合成公司"
-    assert first["K8"].value == " 险种类型：企业养老[√]工伤保险[ ]"
+    assert first["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
     # 中间页删除合计行与两行签名（trailing_rows=2）
     assert first["A11"].value == "1" and first["A24"].value == "14"
     assert "合计" not in {cell.value for row in first.iter_rows() for cell in row}
@@ -413,9 +416,10 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
 
     # 尾页（续页）：不再写标题 / 检验码
     assert last["A2"].value is None and last["A3"].value is None
-    assert last["K6"].value == " 经办机构(签章)："
+    assert last["K5"].value == SOCIAL_SHIFT + "经办机构(签章)："
+    assert "K5:N6" in {str(item) for item in last.merged_cells.ranges}
     assert last["A8"].value == "单位名称：合成公司"
-    assert last["K8"].value == " 险种类型：企业养老[√]工伤保险[ ]"
+    assert last["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
     assert last["A11"].value == "15" and last["C11"].value == "测试15"
     assert last["A20"].value == "24"
     # 未用 4 行明细删除后：合计行 25→21，签名 26/27→22/23
@@ -443,7 +447,7 @@ def test_social_workbook_single_page_keeps_total_and_signatures(tmp_path):
     book = load_workbook(destination)
     sheet = book["第1页"]
     assert sheet["A2"].value == "2026年05月至2026年05月社会保险缴费明细表"
-    assert sheet["K8"].value == " 险种类型：企业养老[ ]工伤保险[√]"
+    assert sheet["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[ ]工伤保险[√]"
     assert sheet["A11"].value == "1" and sheet["A15"].value == "5"
     assert sheet["B16"].value == "合计" and float(sheet["G16"].value) == 50.0
     assert sheet["A17"].value == "缴费单位负责人：合成公司"
@@ -463,26 +467,39 @@ def test_social_workbook_empty_first_fields_when_meta_blank(tmp_path):
     # 未填期间时标题只剩 suffix；未填检验码时只剩 prefix；险种类型取模板 meta 默认
     assert first["A2"].value == "社会保险缴费明细表"
     assert first["A3"].value == "文件检验码："
-    assert first["K8"].value == " 险种类型：企业养老[√]工伤保险[ ]"
+    assert first["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
     assert first["A8"].value == "单位名称：合成公司"
     book.close()
 
 
-def test_social_template_header_rows_and_borders_avoid_wps_clipping_and_heavy_lines():
-    """首页行高需让 10pt 三行与 16pt 标题完整落在行裁剪区内；边框用 hair 贴近官方 0.5pt 细线。"""
+def test_social_template_header_layout_fonts_and_borders_match_official():
+    """首页行高/字体保证标题与左上三行完整且宽度贴近官方；边框 hair；右侧标签用微移空格对齐。"""
     for name in ("养老缴费明细", "工伤缴费明细"):
-        _, template_path = social_config(name)
+        config, template_path = social_config(name)
         book = load_workbook(template_path)
         first = book["首页"]
         heights = {r: first.row_dimensions[r].height for r in range(1, 9)}
-        # 行 3–5 承载 10pt 三行（文件检验码 / 真伪提示 / 校验网址），行高需 ≥12.1pt 才不被裁剪
-        assert all(heights[r] >= 12.1 for r in (3, 4, 5)), name
+        # 行 3 = STSong 10pt（需 ≥12.65）、行 4 = 宋体 10pt（需 ≥12.05）、行 5 = Times URL（需 ≥12.9）
+        assert heights[3] >= 12.9 and heights[4] >= 12.2 and heights[5] >= 12.9, name
         # 标题底对齐行 2 底部：行 1 + 行 2 保持 67.5pt，标题垂直位置不变
         assert heights[1] + heights[2] == pytest.approx(67.5)
         # 行 1–8 合计保持 162.75pt，表格顶线位置不变
         assert sum(heights.values()) == pytest.approx(162.75)
-        # 行 6/7 吸收行 3–5 的增量后仍容纳 11pt 标签
-        assert heights[6] >= 13.5 and heights[7] >= 13.5
+        # 行 6/7 吸收行 3–5 的增量后仍容纳 11pt 标签（需 ≥13.3）
+        assert heights[6] >= 13.7 and heights[7] >= 13.7
+        # 左上三行按官方比例宽度选字体：校验码行 STSong、真伪提示宋体、网址行 Times New Roman
+        assert first["A3"].font.name == "STSong" and first["A3"].font.sz == 10
+        assert first["A4"].font.name == "宋体" and first["A4"].font.sz == 10
+        assert first["A5"].font.name == "Times New Roman" and first["A5"].font.sz == 10
+        # 经办机构标签跨行 5–6 合并且垂直居中，落在官方 y≈103（较单占行 6 上移约 7pt）
+        merged = {str(item) for item in first.merged_cells.ranges}
+        assert "K5:N6" in merged and "K6:N6" not in merged
+        assert first["K5"].value == SOCIAL_SHIFT + "经办机构(签章)："
+        assert first["K5"].alignment.vertical == "center"
+        # 右侧标签前缀带 en/thin space 微移（普通前导空格会被 WPS 裁掉）
+        assert config["prefixes"]["经办日期"].startswith(SOCIAL_SHIFT)
+        assert config["prefixes"]["险种类型"].startswith(SOCIAL_SHIFT)
+        assert not config["prefixes"]["经办日期"].startswith(" ")
         # 明细与合计行的边框为 hair（WPS 导出约 0.5pt 发丝线，thin 会导出约 0.96pt 粗线）
         for coord in ("A11", "N11", "A25", "N25"):
             cell = first[coord]
@@ -493,4 +510,5 @@ def test_social_template_header_rows_and_borders_avoid_wps_clipping_and_heavy_li
             assert getattr(first["A9"].border, edge).style == "hair"
         nxt = book["续页"]
         assert nxt["A11"].border.left.style == "hair"
+        assert "K5:N6" in {str(item) for item in nxt.merged_cells.ranges}
         book.close()

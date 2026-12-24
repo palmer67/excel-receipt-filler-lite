@@ -23,6 +23,15 @@ COLS = "ABCDEFGHIJKLMN"
 THIN = Side(style="hair", color="000000")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "宋体"
+# 左上三行按官方 STSong-Light 的比例宽度排版：宋体在 WPS 里把 ASCII 一律按半个汉字宽导出，
+# 网址行会比官方宽 50pt 伸到标题下方、校验码行也会越过标题起点；改用与官方字形最接近的字体：
+# 第 1 行 STSong（华文宋体，同官方 STSong-Light），第 3 行 Times New Roman（中文回退宋体），
+# 第 2 行纯中文保持宋体。
+FONT_SONG = "STSong"
+FONT_LATIN = "Times New Roman"
+# 官方原 PDF 右侧标签（经办机构/经办日期/险种类型）起点 x=609，K 列从 600 开始；
+# WPS 会裁掉单元格文本开头的普通空格/全角空格，用 en space + thin space 微移 +7.7pt 对齐到 609.25。
+RIGHT_LABEL_SHIFT = "\u2002\u2009"
 
 DETAIL_START = 11
 ROWS_PER_PAGE = 14
@@ -40,12 +49,13 @@ DEFAULTS = {
     # 首页（见官方 pdf 实测，行 1–8 合计 162.75pt 不变，表格顶线位置不动）：
     # - 行 1 + 行 2 = 67.5（标题底对齐到行 2 底部，位置不变；行 2 留 17.25 让 16pt 标题
     #   的上沿完整落在单元格裁剪区内，不被 WPS 裁掉）；
-    # - 行 3–5 = 12.2：左上三行 10pt 文字行高需 ≥12.1，否则 WPS 按行裁剪会切掉字脚；
-    #   三行墨迹 72.25 / 84.38 / 96.75pt，对应官方 72.38 / 84.38 / 96.38；
-    # - 行 6/7 = 14.5：吸收行 3–5 增加的 5.1pt，行 8 仍从原位置开始，单位名称/险种类型
-    #   与表格顶线位置不变；行 6 足够容纳 11pt 的经办机构标签，不被裁剪。
+    # - 行 3 = 13.0：STSong 10pt 墨迹高 9.25、距行顶 3.4，行裁剪区需 ≥12.65；
+    # - 行 4 = 12.2：宋体 10pt 纯中文行，需 ≥12.05；
+    # - 行 5 = 13.0：Times New Roman 10pt 含 URL 下伸部，需 ≥12.9；
+    # - 行 6/7 = 13.7：吸收行 3–5 增量，仍足够 11pt 标签（需 ≥13.3）；
+    #   行 8 仍从原位置开始，单位名称/险种类型与表格顶线位置不变。
     "first_heights": {
-        1: 50.25, 2: 17.25, 3: 12.2, 4: 12.2, 5: 12.2, 6: 14.5, 7: 14.5, 8: 29.65,
+        1: 50.25, 2: 17.25, 3: 13.0, 4: 12.2, 5: 13.0, 6: 13.7, 7: 13.7, 8: 29.65,
         9: 20.25, 10: 17.25, 25: 16.5, 26: 36.75, 27: 29.25,
     },
     # 续页：没有标题 / 检验码，经办机构等三行上移（行号与首页相同，行 1 高 37.5 + 4 行 0.75）
@@ -74,16 +84,16 @@ COLUMN_FORMATS = {
 }
 
 
-def font(size):
-    return Font(name=FONT, size=size)
+def font(size, name=FONT):
+    return Font(name=name, size=size)
 
 
 def style(ws, coord, value=None, *, size=10, align="center", valign="center",
-          wrap=False, border=True, numfmt=None, indent=0):
+          wrap=False, border=True, numfmt=None, indent=0, font_name=FONT):
     cell = ws[coord]
     if value is not None:
         cell.value = value
-    cell.font = font(size)
+    cell.font = font(size, font_name)
     cell.alignment = Alignment(horizontal=align, vertical=valign, wrap_text=wrap,
                                indent=indent)
     if border:
@@ -171,20 +181,24 @@ def build_sheet(ws, first: bool, params):
         # 标题：16pt 居中于表格宽（A:N = 20..800pt，中心 410 与官方 409 一致）
         merged(ws, "A2:N2", border=False)
         style(ws, "A2", None, size=16, align="center", valign="bottom", border=False)
-        # 左上小字三行：10pt，缩进 1 级（官方 x≈35）
+        # 左上小字三行：10pt，缩进 1 级（官方 x≈35）；字体见 FONT_SONG / FONT_LATIN 注释
         merged(ws, "A3:E3", border=False)
-        style(ws, "A3", None, size=10, align="left", valign="top", border=False, indent=1)
+        style(ws, "A3", None, size=10, align="left", valign="top", border=False, indent=1,
+              font_name=FONT_SONG)
         merged(ws, "A4:E4", border=False)
         style(ws, "A4", "此件真伪，可通扫描上方二维码进行校验", size=10, align="left",
               valign="top", border=False, indent=1)
         merged(ws, "A5:E5", border=False)
         style(ws, "A5", "或访问https://zwfw.rst.fujian.gov.cn/#/authorize", size=10,
-              align="left", valign="top", border=False, indent=1)
+              align="left", valign="top", border=False, indent=1, font_name=FONT_LATIN)
 
-    # 经办机构(签章)：静态标签（不画章）；社保编码 / 经办日期 / 单位名称 / 险种类型
-    # 由引擎按 fields 写入（首页与续页同一行号）。
-    merged(ws, "K6:N6", border=False)
-    style(ws, "K6", " 经办机构(签章)：", size=11, align="left", valign="top", border=False)
+    # 经办机构(签章)：静态标签（不画章），跨行 5–6 合并、垂直居中，使首页标签落在官方
+    # y≈103 的位置（单占行 6 会被左上三行撑高后的行高推到 y≈109，低 2mm）；
+    # 续页行 5 极矮（0.75pt），合并后位置与原先基本一致。
+    # 社保编码 / 经办日期 / 单位名称 / 险种类型由引擎按 fields 写入（首页与续页同一行号）。
+    merged(ws, "K5:N6", border=False)
+    style(ws, "K5", RIGHT_LABEL_SHIFT + "经办机构(签章)：", size=11, align="left",
+          valign="center", border=False)
     merged(ws, "A7:E7", border=False)
     style(ws, "A7", None, size=11, align="left", valign="top", border=False)
     merged(ws, "K7:N7", border=False)
