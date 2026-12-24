@@ -19,6 +19,11 @@ COLS = "ABCDEFGHIJKL"
 THIN = Side(style="thin", color="000000")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "宋体"
+# 数据区字体：官方原 PDF 用 STSong-Light（比例宽度，数字约 0.46em）；宋体在 WPS 里
+# 把 ASCII 一律按半字宽（0.5em）导出，账目年月/证件号码/金额都比原版宽约 10%~13%，
+# 账目年月会顶满单元格。STSong（华文宋体）与官方同为比例宽度：8pt「202605-202605」
+# 宽 47.0pt（官方 47.4），9pt 18 位证件号宽 75.6pt（官方 74.8），中文仍为 1em 等宽。
+FONT_DATA = "STSong"
 
 # 校准后的版式参数（由 WPS 打印预览实测对版得出，勿随意改动）
 DEFAULTS = {
@@ -33,16 +38,16 @@ DEFAULTS = {
 }
 
 
-def font(size):
-    return Font(name=FONT, size=size)
+def font(size, name=FONT):
+    return Font(name=name, size=size)
 
 
 def style(ws, coord, value=None, *, size=9, align="left", valign="center",
-          wrap=False, border=True, numfmt=None, indent=0):
+          wrap=False, border=True, numfmt=None, indent=0, font_name=FONT):
     cell = ws[coord]
     if value is not None:
         cell.value = value
-    cell.font = font(size)
+    cell.font = font(size, font_name)
     cell.alignment = Alignment(horizontal=align, vertical=valign, wrap_text=wrap,
                                indent=indent)
     if border:
@@ -117,24 +122,32 @@ def build_header(ws):
 def build_data_rows(ws, first_row=6, count=12):
     for r in range(first_row, first_row + count):
         for col in COLS:
+            # 官方原版「证件号码」「账目年月」两列数据顶端对齐（文字贴单元格上沿），
+            # 其余列垂直居中；字体统一用 STSong 复现官方的数字宽度。
+            vertical = "top" if col in "CG" else "center"
             if col == "A":
-                style(ws, f"{col}{r}", None, size=9, align="center")
+                style(ws, f"{col}{r}", None, size=9, align="center",
+                      valign=vertical, font_name=FONT_DATA)
             elif col in "BCDE":
-                style(ws, f"{col}{r}", None, size=9, align="left")
+                style(ws, f"{col}{r}", None, size=9, align="left",
+                      valign=vertical, font_name=FONT_DATA)
             elif col in "FG":
-                style(ws, f"{col}{r}", None, size=8, align="left")
+                style(ws, f"{col}{r}", None, size=8, align="left",
+                      valign=vertical, font_name=FONT_DATA)
             else:
-                style(ws, f"{col}{r}", None, size=8, align="right", numfmt="#,##0.00")
+                style(ws, f"{col}{r}", None, size=8, align="right",
+                      valign=vertical, numfmt="#,##0.00", font_name=FONT_DATA)
 
 
 def build_total_row(ws, r=18):
     merged(ws, f"A{r}:C{r}")
-    style(ws, f"A{r}", "合计：", size=9, align="center", border=False)
-    style(ws, f"D{r}", None, size=9, align="left")
+    style(ws, f"A{r}", "合计：", size=9, align="center", border=False, font_name=FONT_DATA)
+    style(ws, f"D{r}", None, size=9, align="left", font_name=FONT_DATA)
     merged(ws, f"E{r}:H{r}")
     style(ws, f"E{r}", None, size=9, border=False)
     for col in "IJKL":
-        style(ws, f"{col}{r}", None, size=8, align="right", numfmt="#,##0.00")
+        style(ws, f"{col}{r}", None, size=8, align="right", numfmt="#,##0.00",
+              font_name=FONT_DATA)
 
 
 def build_footer_rows(ws):

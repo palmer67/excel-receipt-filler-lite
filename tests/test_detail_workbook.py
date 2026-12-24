@@ -91,6 +91,31 @@ def test_detail_template_first_page_header_matches_official_positions():
     book.close()
 
 
+def test_detail_template_data_fonts_and_top_alignment_match_official():
+    """数据区用 STSong（数字比例宽度与官方 STSong-Light 一致）；证件号码/账目年月顶端对齐。"""
+    for name in ("医保缴费明细", "生育缴费明细"):
+        config, workbook_path = load_template(ROOT / "templates" / f"{name}.json")
+        # STSong 9pt 的 18 位证件号实测 75.6pt、17 位+X 76.5~77.7pt，usable 82 保证不再被缩到 8.25
+        assert config["autofit"]["证件号码"] == {"base": 9, "usable": 82, "min": 6}
+        book = load_workbook(workbook_path)
+        for sheet_name in ("首页", "续页"):
+            sheet = book[sheet_name]
+            for col in "ABCDEFGHIJKL":
+                cell = sheet[f"{col}6"]
+                assert cell.font.name == "STSong", (name, sheet_name, col)
+                expected_vertical = "top" if col in "CG" else "center"
+                assert cell.alignment.vertical == expected_vertical, (name, sheet_name, col)
+            # 字号保持原样：序号/中文列 9pt，费款所属期/账目年月/金额列 8pt
+            assert sheet["A6"].font.sz == 9 and sheet["B6"].font.sz == 9 and sheet["C6"].font.sz == 9
+            assert sheet["F6"].font.sz == 8 and sheet["G6"].font.sz == 8 and sheet["I6"].font.sz == 8
+            # 合计行数据字体同数据区（合计文字与金额数字收窄，与官方一致）
+            assert sheet["A18"].font.name == "STSong" and sheet["D18"].font.name == "STSong"
+            assert all(sheet[f"{col}18"].font.name == "STSong" for col in "IJKL")
+            # 表头中文保持宋体（与原版字形一致，不含数字，宽度无差异）
+            assert sheet["C4"].font.name == "宋体" and sheet["G4"].font.name == "宋体"
+        book.close()
+
+
 def test_maternity_preset_reads_mapped_columns_end_to_end(tmp_path):
     config, template_path = load_template(ROOT / "templates" / "生育缴费明细.json")
     records = [
@@ -151,7 +176,7 @@ def test_build_detail_workbook_paginates_totals_and_page_numbers(tmp_path):
     assert first["A18"].value is None  # 非尾页已删合计行
     assert first["B6"].value == "测试1"
     assert first["C6"].value == "35050019900101001X"
-    assert first["C6"].font.sz == 8.25  # autofit 证件号连续缩字号
+    assert first["C6"].font.name == "STSong" and first["C6"].font.sz == 9.0  # STSong 9pt 整号放下（usable 82）
     assert second["B6"].value == "测试13" and second["F18"].value == "第2页"
     assert last["B6"].value == "测试25" and last["B10"].value == "测试29"
     assert last["A11"].value == "合计：" and last["D11"].value == "职工在职"
