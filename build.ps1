@@ -62,6 +62,7 @@ $pyInstallerArgs += @(
     '--copy-metadata','imagesize',
     '--copy-metadata','pypdfium2',
     '--add-data',"$templates;templates",
+    '--add-data',"$(Join-Path $project 'assets');assets",
     '--add-data',"$buildInfo;.",
     (Join-Path $project 'run_app.py')
 )

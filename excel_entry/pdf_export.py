@@ -132,6 +132,10 @@ def trim_pdf_pages(pdf_path, width_pt=None, height_pt=None) -> bool:
 
 def convert_excel_to_pdf(xlsx_path: Path, pdf_path: Path):
     """Export a local XLSX copy through WPS Spreadsheets COM automation."""
+    # 模板用了官方原版字体 Adobe 宋体 Std L（STSong-Light）；先确保随包内置的字体
+    # 已装进当前用户，WPS 新起的进程才能按原版字体排版导出。
+    from .fonts import ensure_bundled_font
+    ensure_bundled_font()
     try:
         import pythoncom
         import win32com.client

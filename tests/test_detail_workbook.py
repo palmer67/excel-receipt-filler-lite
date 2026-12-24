@@ -92,17 +92,17 @@ def test_detail_template_first_page_header_matches_official_positions():
 
 
 def test_detail_template_data_fonts_and_official_alignment():
-    """整表（表头+数据）统一用 STSong（数字比例宽度与官方 STSong-Light 一致）；证件号码/账目年月按官方顶端对齐。"""
+    """整表（表头+数据）统一用官方原版字体 Adobe 宋体 Std L（=STSong-Light）；证件号码/账目年月按官方顶端对齐。"""
     for name in ("医保缴费明细", "生育缴费明细"):
         config, workbook_path = load_template(ROOT / "templates" / f"{name}.json")
-        # STSong 9pt 的 18 位证件号实测 75.6pt、17 位+X 76.5~77.7pt，usable 82 保证不再被缩到 8.25
+        # 原版字体 9pt 的 18 位证件号实测 74.8pt、17 位+X 74.5~77.7pt，usable 82 保证不再被缩到 8.25
         assert config["autofit"]["证件号码"] == {"base": 9, "usable": 82, "min": 6}
         book = load_workbook(workbook_path)
         for sheet_name in ("首页", "续页"):
             sheet = book[sheet_name]
             for col in "ABCDEFGHIJKL":
                 cell = sheet[f"{col}6"]
-                assert cell.font.name == "STSong", (name, sheet_name, col)
+                assert cell.font.name == "Adobe 宋体 Std L", (name, sheet_name, col)
                 # 与官方原版一致：证件号码/账目年月顶端对齐、其余居中（不是为好看改居中）
                 expected_vertical = "top" if col in "CG" else "center"
                 assert cell.alignment.vertical == expected_vertical, (name, sheet_name, col)
@@ -110,18 +110,21 @@ def test_detail_template_data_fonts_and_official_alignment():
             assert sheet["A6"].font.sz == 9 and sheet["B6"].font.sz == 9 and sheet["C6"].font.sz == 9
             assert sheet["F6"].font.sz == 8 and sheet["G6"].font.sz == 8 and sheet["I6"].font.sz == 8
             # 合计行数据字体同数据区（合计文字与金额数字收窄，与官方一致）
-            assert sheet["A18"].font.name == "STSong" and sheet["D18"].font.name == "STSong"
-            assert all(sheet[f"{col}18"].font.name == "STSong" for col in "IJKL")
+            assert sheet["A18"].font.name == "Adobe 宋体 Std L" and sheet["D18"].font.name == "Adobe 宋体 Std L"
+            assert all(sheet[f"{col}18"].font.name == "Adobe 宋体 Std L" for col in "IJKL")
             # 金额列数字格式尾部带两个空格占位，右对齐时与右边框留约 4.8pt（官方 5pt）
             assert sheet["H6"].number_format == '#,##0.00"  "' and sheet["I6"].number_format == '#,##0.00"  "'
             assert sheet["I18"].number_format == '#,##0.00"  "' and sheet["L18"].number_format == '#,##0.00"  "'
-            # 表头与页眉同样用 STSong（官方整表都是 STSong-Light，宋体表头显得更粗更大）
-            assert sheet["C4"].font.name == "STSong" and sheet["G4"].font.name == "STSong"
-            assert sheet["I4"].font.name == "STSong" and sheet["I5"].font.name == "STSong"
-            assert sheet["A3"].font.name == "STSong" and sheet["E3"].font.name == "STSong"
-            assert sheet["F19"].font.name == "STSong"
+            # 表头与页眉同样用官方原版字体（STSong-Light → Adobe 宋体 Std L）
+            official = "Adobe 宋体 Std L"
+            assert sheet["C4"].font.name == official and sheet["G4"].font.name == official
+            assert sheet["I4"].font.name == official and sheet["I5"].font.name == official
+            assert sheet["A3"].font.name == official and sheet["E3"].font.name == official
+            assert sheet["F19"].font.name == official
             if sheet_name == "首页":
-                assert sheet["F2"].font.name == "STSong"
+                assert sheet["F2"].font.name == official
+            # 两行表头（费款所属期 / 单位缴费基数）首行留空，复现官方在合并格内偏下的位置
+            assert sheet["F4"].value.startswith("\n费款所属") and sheet["H4"].value.startswith("\n单位缴费基")
         # 官方医保 / 生育明细纸型为 750×595pt（264.6×210mm），会裁掉 A4 左右多出的边距
         assert config["pdf_page"] == {"width_pt": 750, "height_pt": 595}
         book.close()
@@ -187,7 +190,8 @@ def test_build_detail_workbook_paginates_totals_and_page_numbers(tmp_path):
     assert first["A18"].value is None  # 非尾页已删合计行
     assert first["B6"].value == "测试1"
     assert first["C6"].value == "35050019900101001X"
-    assert first["C6"].font.name == "STSong" and first["C6"].font.sz == 9.0  # STSong 9pt 整号放下（usable 82）
+    # 官方原版字体 Adobe 宋体 Std L 9pt 整号放下（usable 82）
+    assert first["C6"].font.name == "Adobe 宋体 Std L" and first["C6"].font.sz == 9.0
     assert second["B6"].value == "测试13" and second["F18"].value == "第2页"
     assert last["B6"].value == "测试25" and last["B10"].value == "测试29"
     assert last["A11"].value == "合计：" and last["D11"].value == "职工在职"

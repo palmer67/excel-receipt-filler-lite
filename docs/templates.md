@@ -169,17 +169,26 @@
 `续页` 无标题，单位信息在第 3 行、第 1–3 行行高见 `next_heights`。
 
 整表字体按官方样张校正（医保 / 生育共用同一版式）：官方原 PDF 整表（页眉、表头、
-数据、合计、页脚）都用比例宽度的 STSong-Light；宋体在 WPS 里把 ASCII 一律按半字宽
-导出——账目年月等数字串会比原版宽约 13%、顶满单元格，表头中文也显得更粗更大。
-因此模板 `FONT` 与 `FONT_DATA` 都是 `STSong`（华文宋体）：8pt「202605-202605」宽
-47.0pt（官方 47.4）、9pt 18 位证件号宽 75.6pt（官方 74.8），中文仍 1em 等宽。
-因此 `autofit.证件号码.usable` 由 75 调到 82，让 9pt 证件号整号放下、不再被缩到
-8.25pt（`fit_font_size` 仍按 0.5em/字符估算，82 对应估算 18×0.5×9=81pt）。
-「证件号码」「账目年月」两列（C、G）数据格与官方一致保持垂直顶端对齐（文字贴
-单元格上沿，实测距上边 4.7/4.4pt，官方 2.2/3.0pt），其余列垂直居中；曾一度全改
-居中，用户明确要求「和原版一样」而非好看，已恢复顶端对齐。
-改动时同步改 `tools/build_detail_template.py` 的 `FONT`/`FONT_DATA` 与两个模板
-JSON 的 `autofit`，重建后复制到 `生育缴费明细.xlsx`。
+数据、合计、页脚）都用 STSong-Light，即 Adobe 中文版宋体「Adobe 宋体 Std L」
+（PostScript 名 AdobeSongStd-Light，数字宽 0.462em，行距与官方一致）。Windows
+不自带该字体，工具内置 `assets/fonts/AdobeSongStd-Light.otf`：`excel_entry/fonts.py`
+的 `ensure_bundled_font()` 在每次 `convert_excel_to_pdf` 前调用——未装时复制到
+`%LOCALAPPDATA%\Microsoft\Windows\Fonts`、写 HKCU 字体注册表并广播 WM_FONTCHANGE，
+已装则只调用 AddFontResourceW 确保加载（幂等，失败不阻塞导出）；`build.ps1` 用
+`--add-data assets;assets` 一起打包。模板 `FONT` 与 `FONT_DATA` 都写 `Adobe 宋体 Std L`
+（必须与 `fonts.FONT_FAMILY` 一致），导出的 PDF 里字体名即 AdobeSongStd-Light。
+不用宋体（ASCII 半字宽，数字比官方宽约 13%、账目年月顶满单元格），也不再用 STSong
+（数字偏瘦小、行首留白不同，证件号/账目年月贴顶和表头位置都对不上）。
+`autofit.证件号码.usable` 82：原版字体 9pt 的 18 位证件号宽约 74.8pt，
+`fit_font_size` 按 0.5em/字符估算（82 对应 18×0.5×9=81pt）刚好整号放下。
+
+数据行对齐与表头位置：「证件号码」「账目年月」两列（C、G）数据格与官方一致保持
+垂直顶端对齐（文字贴单元格上沿），其余列垂直居中。两行表头「费款所属期」（F4）与
+「单位缴费基数」（H4）官方在合并格内偏下（墨迹 87.7~106.3pt，距顶 16pt、距底 5.6pt；
+居中时只有 81.2~100.8pt 偏高约 6.5pt），模板在文本前留一个空行（`"\n费款所属\n期"`、
+`"\n单位缴费基\n数"`）再垂直居中，整体下移半行约 5.8pt 落到 87.0~106.8pt，与官方
+差 <1pt。改动时同步改 `tools/build_detail_template.py` 的 `FONT`/`FONT_DATA` 与两个
+模板 JSON 的 `autofit`，重建后复制到 `生育缴费明细.xlsx`。
 
 金额列（H–L 与合计行 I–L）数字格式用 `#,##0.00"  "`（模板常量 `MONEY_FMT`，尾部两个
 引号空格，各约 2pt）：WPS 右对齐默认几乎贴住右边框（约 0.8pt），官方原版留白 5pt，

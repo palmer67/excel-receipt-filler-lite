@@ -18,13 +18,12 @@ from openpyxl.worksheet.page import PageMargins
 COLS = "ABCDEFGHIJKL"
 THIN = Side(style="thin", color="000000")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
-# 官方整表（含表头、页眉页脚）统一用 STSong-Light；本机没有该内置字体，
-# 统一用「华文宋体 STSong」近似：中文仍 1em 等宽，数字是比例宽度（8pt
-# 「202605-202605」宽 47.0pt，官方 47.4；9pt 18 位证件号 75.6pt，官方 74.8）。
-# 不用宋体（SimSun）：它把 ASCII 一律按半字宽导出，数字比官方宽约 10%~13%，
-# 账目年月会顶满单元格。
-FONT = "STSong"
-FONT_DATA = "STSong"
+# 官方整表（含表头、页眉页脚）统一用 STSong-Light（Adobe 中文版「Adobe 宋体 Std L」，
+# PostScript 名 AdobeSongStd-Light，数字宽 0.462em、行高度量与官方一致）。该字体不随
+# Windows 自带，由工具随包内置并在导出前自动注册到用户字体（excel_entry/fonts.py），
+# 模板里写中文族名「Adobe 宋体 Std L」，WPS 导出的 PDF 字体会是 AdobeSongStd-Light。
+FONT = "Adobe 宋体 Std L"
+FONT_DATA = "Adobe 宋体 Std L"
 # 金额列右对齐时 WPS 几乎贴住右边框（约 0.8pt），官方原版留白 5pt；自定义数字格式
 # 末尾加两个引号空格（每个约 2pt）把数字向左推 4pt，落点约 4.8pt，与官方一致。
 MONEY_FMT = '#,##0.00"  "'
@@ -114,9 +113,12 @@ def build_header(ws):
     style(ws, "K4", "缴费总金额", align="center", border=False)
     style(ws, "L4", "划拨金额", align="center", border=False)
     merged(ws, "F4:F5")
-    style(ws, "F4", "费款所属\n期", align="center", wrap=True, border=False)
+    # 两行表头（费款所属期 / 单位缴费基数）官方原版在合并格内偏下（墨迹 87.7~106.3pt，
+    # 居中时只有 81.2~100.8pt 偏高约 6.5pt）：文本前留一个空行再垂直居中，整体下移半行
+    # （约 5.8pt）落到 87.0~106.6pt，与官方差小于 1pt。
+    style(ws, "F4", "\n费款所属\n期", align="center", wrap=True, border=False)
     merged(ws, "H4:H5")
-    style(ws, "H4", "单位缴费基\n数", align="center", wrap=True, border=False)
+    style(ws, "H4", "\n单位缴费基\n数", align="center", wrap=True, border=False)
     merged(ws, "I4:J4")
     style(ws, "I4", "职工基本医疗保险缴费", align="center", border=False)
     style(ws, "I5", "单位实缴金额", align="center")
