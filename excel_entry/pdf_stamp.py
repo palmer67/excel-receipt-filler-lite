@@ -2,7 +2,8 @@
 
 用于报告类 PDF 的批量叠图：给定一个 PDF 文件夹、输出目录和一组图片配置
 （图片路径、左上角坐标 X/Y、固定宽高，单位均为毫米；每张图可选放置范围：
-留空=每页都放，填页码=只放该页），另存到输出目录，不修改源文件。
+留空=每页都放，填页码=只放该页；每张图可选层级：below=文字下层（默认，章不遮字）、
+above=文字上层），另存到输出目录，不修改源文件。
 """
 from __future__ import annotations
 
@@ -71,15 +72,29 @@ def normalize_overlay_configs(items, page_scope=("all", None)) -> list[dict]:
             raise ValueError(f"第 {index} 张图片的宽和高必须大于 0")
         scope_mode, scope_page = _overlay_scope(item, index, page_scope)
         try:
+            layer = normalize_overlay_layer(item.get("layer"))
+        except ValueError as exc:
+            raise ValueError(f"第 {index} 张图片：{exc}") from exc
+        try:
             with Image.open(image_path) as picture:
                 picture.verify()
         except Exception as exc:
             raise ValueError(f"第 {index} 张图片无法读取：{image_path.name}（{exc}）") from exc
         normalized.append({"image": str(image_path), **numbers,
-                           "scope": scope_mode, "page": scope_page})
+                           "scope": scope_mode, "page": scope_page, "layer": layer})
     if not normalized:
         raise ValueError("请至少添加一张要叠加的图片")
     return normalized
+
+
+def normalize_overlay_layer(value) -> str:
+    """叠图层级：below=文字下层（默认，章不遮字），above=文字上层。"""
+    text = str(value or "below").strip().lower()
+    if text in ("below", "back", "under", "bottom"):
+        return "below"
+    if text in ("above", "front", "over", "top"):
+        return "above"
+    raise ValueError(f"叠图层级不是有效值：{value}")
 
 
 def normalize_page_scope(page_mode="all", page_number=None) -> tuple[str, int | None]:
@@ -134,7 +149,10 @@ def _stamp_pdf_normalized(source: Path, destination: Path,
                 if not overlay_applies_to_page(overlay, number):
                     continue
                 rect = pymupdf.Rect(*overlay_rect_pt(overlay))
-                page.insert_image(rect, filename=overlay["image"], overlay=True, keep_proportion=False)
+                # layer=below → 图片插到页面内容下层（原 PDF 的文字、表格线盖在章上面）；
+                # above → 维持旧行为，图片盖在文字上。
+                on_top = overlay.get("layer", "below") != "below"
+                page.insert_image(rect, filename=overlay["image"], overlay=on_top, keep_proportion=False)
                 placed = True
             if placed:
                 stamped += 1
@@ -248,12 +266,16 @@ def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=
 
 
 def render_preview(pdf_path, overlays, max_width=300, max_height=430, page_number=1):
-    """渲染指定页并叠加在该页生效的图片，供界面预览（单位换算与导出相同）。"""
+    """渲染指定页并按层级叠图，供界面预览（单位换算与导出相同）。
+
+    layer=below 的图片先铺在白底上，再把带透明通道的页面内容（文字/表格线）盖上去；
+    导出时同样把 below 图片插在页面内容下层，预览与成品层级一致。
+    """
     from PIL import Image, ImageDraw
     import pymupdf
 
     page_width_pt, page_height_pt = A4_PT
-    base = None
+    page_layer = None
     if pdf_path:
         path = Path(pdf_path)
         if path.is_file():
@@ -266,17 +288,21 @@ def render_preview(pdf_path, overlays, max_width=300, max_height=430, page_numbe
                 page = document[int(page_number) - 1]
                 page_width_pt, page_height_pt = page.rect.width, page.rect.height
                 zoom = min(max_width / page_width_pt, max_height / page_height_pt)
-                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-                base = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples).convert("RGBA")
+                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=True)
+                page_layer = Image.frombytes("RGBA", (pixmap.width, pixmap.height), pixmap.samples)
             finally:
                 document.close()
-    if base is None:
+    if page_layer is not None:
+        size = page_layer.size
+    else:
         zoom = min(max_width / page_width_pt, max_height / page_height_pt)
         size = (max(1, round(page_width_pt * zoom)), max(1, round(page_height_pt * zoom)))
-        base = Image.new("RGBA", size, "white")
-        draw = ImageDraw.Draw(base)
+    canvas = Image.new("RGBA", size, "white")
+    if page_layer is None:
+        draw = ImageDraw.Draw(canvas)
         draw.rectangle((0, 0, size[0] - 1, size[1] - 1), outline="#DCDED5")
-    scale = base.width / page_width_pt
+    scale = canvas.width / page_width_pt
+    below, above = [], []
     for overlay in overlays or []:
         if not overlay_applies_to_page(overlay, page_number):
             continue
@@ -293,7 +319,17 @@ def render_preview(pdf_path, overlays, max_width=300, max_height=430, page_numbe
             with Image.open(image_path) as picture:
                 icon = picture.convert("RGBA").resize(
                     (max(1, round(width)), max(1, round(height))), Image.LANCZOS)
-            base.paste(icon, (round(x), round(y)), icon)
+            position = (round(x), round(y))
+            if str(overlay.get("layer") or "below").strip().lower() == "above":
+                above.append((icon, position))
+            else:
+                below.append((icon, position))
         except Exception:
             continue
-    return base.convert("RGB")
+    for icon, position in below:
+        canvas.paste(icon, position, icon)
+    if page_layer is not None:
+        canvas = Image.alpha_composite(canvas, page_layer)
+    for icon, position in above:
+        canvas.paste(icon, position, icon)
+    return canvas.convert("RGB")

@@ -581,7 +581,8 @@ class App(tk.Tk):
                  justify="left", anchor="w", wraplength=1000,
                  text="把统一的透明图片批量叠加到所选文件夹内每份 PDF（也可只选一个 PDF 文件测试），输出到新目录"
                       "（不修改原 PDF）。坐标与尺寸单位为毫米，原点在页面左上角；每张图可单独设置放置页"
-                      "（「仅第」留空 = 每页都放，填页码 = 只放该页）。").pack(fill="x", pady=(0, 10))
+                      "（「仅第」留空 = 每页都放，填页码 = 只放该页）；勾选「文字下」= 图片放在文字下层"
+                      "（章不遮字），取消勾选 = 图片盖在文字上。").pack(fill="x", pady=(0, 10))
         body = tk.Frame(self.stamp_tab, bg=WINDOW_BG)
         body.pack(fill="both", expand=True)
         # 先固定右侧预览宽度，保证窗口较窄时预览也不会被挤出可视区域
@@ -629,7 +630,8 @@ class App(tk.Tk):
 
         images_head = tk.Frame(left, bg=WINDOW_BG)
         images_head.pack(fill="x", pady=(2, 4))
-        tk.Label(images_head, text="叠加图片（每张图可单独设置放置页：留空 = 每页都放，填数字 = 只放该页）",
+        tk.Label(images_head, text="叠加图片（每张图可单独设置放置页：留空 = 每页都放，填数字 = 只放该页；"
+                                   "「文字下」= 放在文字下层，章不遮字）",
                  bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
         Button(images_head, text="添加图片", command=self.add_stamp_row, kind="secondary",
                bg=WINDOW_BG, height=28).pack(side="right")
@@ -652,6 +654,7 @@ class App(tk.Tk):
         height_var = tk.StringVar(value="" if data.get("height") is None else str(data.get("height")))
         raw_page = data.get("page")
         page_var = tk.StringVar(value="" if raw_page is None else str(raw_page).strip())
+        below_var = tk.BooleanVar(value=str(data.get("layer") or "below").strip().lower() != "above")
         frame = tk.Frame(self.stamp_rows_frame, bg=WINDOW_BG)
         frame.pack(fill="x", pady=2)
         frame.columnconfigure(1, weight=1)
@@ -661,7 +664,8 @@ class App(tk.Tk):
         Entry(frame, textvariable=image_var, width=13, bg=WINDOW_BG).grid(
             row=0, column=1, sticky="ew", padx=(2, 4))
         row = {"frame": frame, "label_var": label_var, "image": image_var, "x": x_var,
-               "y": y_var, "width": width_var, "height": height_var, "page": page_var}
+               "y": y_var, "width": width_var, "height": height_var, "page": page_var,
+               "below": below_var}
         Button(frame, text="选择…", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
                bg=WINDOW_BG, height=28).grid(row=0, column=2, padx=(0, 6))
         for offset, (key, text, width) in enumerate((("x", "X", 5), ("y", "Y", 5),
@@ -679,9 +683,12 @@ class App(tk.Tk):
             row=0, column=13, padx=(2, 4))
         Button(frame, text="删除", command=lambda r=row: self.remove_stamp_row(r), kind="quiet",
                bg=WINDOW_BG, height=28).grid(row=0, column=14, padx=(6, 0))
+        # 层级：默认在文字下层（章不遮字），取消勾选则盖在文字/表格线上
+        ttk.Checkbutton(frame, text="文字下", variable=below_var,
+                        command=self.schedule_stamp_preview).grid(row=0, column=15, padx=(6, 0))
         self.stamp_overlays.append(row)
         self.renumber_stamp_rows()
-        for variable in (image_var, x_var, y_var, width_var, height_var, page_var):
+        for variable in (image_var, x_var, y_var, width_var, height_var, page_var, below_var):
             variable.trace_add("write", lambda *_: self.schedule_stamp_preview())
         self.schedule_stamp_preview()
 
@@ -706,7 +713,8 @@ class App(tk.Tk):
             overlays.append({"image": row["image"].get().strip(), "x": row["x"].get().strip(),
                              "y": row["y"].get().strip(), "width": row["width"].get().strip(),
                              "height": row["height"].get().strip(),
-                             "page": row["page"].get().strip()})
+                             "page": row["page"].get().strip(),
+                             "layer": "below" if row["below"].get() else "above"})
         return {"pdf_dir": self.stamp_pdf_dir.get().strip(),
                 "output_dir": self.stamp_output_dir.get().strip(),
                 "preview_page": self.stamp_preview_page.get().strip(),

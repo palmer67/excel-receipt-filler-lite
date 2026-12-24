@@ -435,6 +435,9 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert first["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
     # 中间页删除合计行与两行签名（trailing_rows=2）
     assert first["A11"].value == "1" and first["A24"].value == "14"
+    # 本期正常缴费基数 E 列按金额格式写入：整数也带两位小数（4000 → 4000.00），且存为数值而非文本
+    assert first["E11"].number_format == "0.00" and float(first["E11"].value) == 4000.0
+    assert not isinstance(first["E11"].value, str) and first["E14"].number_format == "0.00"
     assert "合计" not in {cell.value for row in first.iter_rows() for cell in row}
     assert first["A26"].value is None and first["A27"].value is None
     assert first.print_area.split("!")[-1].replace("$", "") == "A1:N24"
@@ -451,6 +454,8 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert last["B21"].value == "合计"
     assert float(last["G21"].value) == 240.0 and float(last["H21"].value) == 120.0
     assert float(last["N21"].value) == 96000.0 and float(last["M21"].value) == 24.0
+    # 合计行的本期正常缴费基数同样按两位小数显示（不再把 96000 显示成整数）
+    assert last["E21"].number_format == "0.00" and float(last["E21"].value) == 96000.0
     # 尾页字段：meta_aliases 把「单位名称」复制到三个签名格
     assert last["A22"].value == "缴费单位负责人：合成公司"
     assert last["J22"].value == "经办人：合成公司"
@@ -545,4 +550,8 @@ def test_social_template_header_layout_fonts_and_borders_match_official():
         # 续页保持原对齐：经办机构居中、社保编码/经办日期 top（落点与官方续页一致）
         assert nxt["K5"].alignment.vertical == "center"
         assert nxt["A7"].alignment.vertical == "top" and nxt["K7"].alignment.vertical == "top"
+        # 本期正常缴费基数（E 列）数据与合计行都用 0.00 两位小数格式
+        for sheet in (first, nxt):
+            assert sheet["E11"].number_format == "0.00"
+            assert sheet["E25"].number_format == "0.00"
         book.close()

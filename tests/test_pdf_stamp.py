@@ -56,7 +56,7 @@ def test_stamp_pdf_keeps_transparent_area_and_multipage(tmp_path):
     original = source.read_bytes()
     target = tmp_path / "out" / "src.pdf"
     pages = pdf_stamp.stamp_pdf(source, target, [{"image": str(png), "x": 10, "y": 10,
-                                                  "width": 20, "height": 20}])
+                                                  "width": 20, "height": 20, "layer": "above"}])
     assert pages == 2
     assert source.read_bytes() == original  # 源文件不被修改
     document = pymupdf.open(target)
@@ -174,7 +174,7 @@ def test_render_preview_uses_selected_page_and_overlay(tmp_path):
     png = make_alpha_png(tmp_path / "logo.png")
     source = make_pdf(tmp_path / "two.pdf", pages=2, fill=(0, 1, 0))
     preview = pdf_stamp.render_preview(source, [{"image": str(png), "x": 10, "y": 10,
-                                                 "width": 20, "height": 20}],
+                                                 "width": 20, "height": 20, "layer": "above"}],
                                        max_width=100, max_height=100, page_number=2)
     assert preview.mode == "RGB" and max(preview.size) <= 100
     # 图片叠在第 2 页左上区域（10mm 缩放后约 14px 起，20px 处落在不透明左半）
@@ -218,8 +218,8 @@ def test_mixed_page_scopes_per_overlay(tmp_path):
     make_pdf(source / "a.pdf", pages=3, fill=(0, 0, 1))
     make_pdf(source / "b.pdf", pages=1, fill=(0, 0, 1))
     overlays = [
-        {"image": str(red), "x": 5, "y": 5, "width": 20, "height": 20, "page": ""},
-        {"image": str(green), "x": 35, "y": 5, "width": 20, "height": 20, "page": "1"},
+        {"image": str(red), "x": 5, "y": 5, "width": 20, "height": 20, "page": "", "layer": "above"},
+        {"image": str(green), "x": 35, "y": 5, "width": 20, "height": 20, "page": "1", "layer": "above"},
     ]
     output = tmp_path / "out"
     summary = pdf_stamp.stamp_directory(source, output, overlays)
@@ -250,7 +250,7 @@ def test_overlay_page_validation_and_preview_filters(tmp_path):
 
     red = make_solid_png(tmp_path / "red.png", (220, 30, 30))
     green = make_solid_png(tmp_path / "green.png", (30, 160, 60))
-    good = {"image": str(red), "x": 5, "y": 5, "width": 20, "height": 20}
+    good = {"image": str(red), "x": 5, "y": 5, "width": 20, "height": 20, "layer": "above"}
     with pytest.raises(ValueError, match="第 1 张图片.*不是有效整数"):
         pdf_stamp.normalize_overlay_configs([{**good, "page": "x"}])
     with pytest.raises(ValueError, match="第 1 张图片.*从 1 开始"):
@@ -258,6 +258,7 @@ def test_overlay_page_validation_and_preview_filters(tmp_path):
     normalized = pdf_stamp.normalize_overlay_configs([
         {**good, "page": ""}, {**good, "image": str(green), "page": "2"}])
     assert [(item["scope"], item["page"]) for item in normalized] == [("all", None), ("single", 2)]
+    assert all(item["layer"] == "above" for item in normalized)
 
     source = make_pdf(tmp_path / "two.pdf", pages=2, fill=(0, 0, 1))
     overlays = [{**good, "page": ""},
@@ -290,6 +291,50 @@ def test_short_pdf_fails_when_any_overlay_page_missing(tmp_path):
     assert not (output / "short.pdf").exists()
     ok = next(item for item in summary["results"] if item["file"] == "a.pdf")
     assert ok["status"] == "成功" and ok["stamped_pages"] == 3
+
+
+def test_overlay_layer_defaults_below_page_content_and_supports_above(tmp_path):
+    """默认图片在文字/表格线下层（章不遮字），layer=above 时才盖在内容上；预览层级一致。"""
+    import pymupdf
+
+    red = make_solid_png(tmp_path / "red.png", (220, 30, 30))
+    source = tmp_path / "content.pdf"
+    document = pymupdf.open()
+    page = document.new_page(width=200, height=200)
+    page.draw_rect(pymupdf.Rect(40, 40, 120, 120), color=None, fill=(0, 0, 0))
+    document.save(source)
+    document.close()
+    overlay = {"image": str(red), "x": 5, "y": 5, "width": 20, "height": 20}
+    assert pdf_stamp.normalize_overlay_configs([overlay])[0]["layer"] == "below"
+    with pytest.raises(ValueError, match="第 1 张图片.*层级"):
+        pdf_stamp.normalize_overlay_configs([{**overlay, "layer": "middle"}])
+
+    below_path = tmp_path / "below.pdf"
+    pdf_stamp.stamp_pdf(source, below_path, [overlay])
+    document = pymupdf.open(below_path)
+    try:
+        pixmap = document[0].get_pixmap(alpha=False)
+        overlap, only_red = pixmap.pixel(50, 50), pixmap.pixel(20, 20)
+        assert max(overlap) < 60  # 上层黑色内容盖住红章
+        assert only_red[0] > 180 and only_red[1] < 100  # 空白处仍显示红章
+    finally:
+        document.close()
+
+    above_path = tmp_path / "above.pdf"
+    pdf_stamp.stamp_pdf(source, above_path, [{**overlay, "layer": "above"}])
+    document = pymupdf.open(above_path)
+    try:
+        top = document[0].get_pixmap(alpha=False).pixel(50, 50)
+        assert top[0] > 180 and top[1] < 100  # 图片盖在黑色内容上
+    finally:
+        document.close()
+
+    below_preview = pdf_stamp.render_preview(source, [overlay], max_width=200, max_height=200)
+    above_preview = pdf_stamp.render_preview(source, [{**overlay, "layer": "above"}],
+                                             max_width=200, max_height=200)
+    assert max(below_preview.getpixel((50, 50))) < 60
+    assert below_preview.getpixel((20, 20))[0] > 180
+    assert above_preview.getpixel((50, 50))[0] > 180
 
 
 def test_render_preview_respects_overlay_page_field(tmp_path):
