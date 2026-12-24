@@ -28,7 +28,7 @@ DEFAULTS = {
     # 列宽（字符单位）；WPS 实测 1 字符单位 = 5.52pt
     "widths": [3.9583, 9.442, 16.8496, 9.4728, 14.5381, 7.9873,
                11.9293, 8.8551, 11.7682, 11.7826, 11.1087, 11.1594],
-    "first_heights": {"1": 25.5, "2": 15.0, "3": 30.0},
+    "first_heights": {"1": 16.4, "2": 16.84, "3": 37.26},
     "next_heights": {"1": 6.75, "2": 8.25, "3": 35.25},
 }
 
@@ -160,10 +160,12 @@ def build_sheet(ws, first: bool, params):
         ws.row_dimensions[r].height = h
 
     if first:
-        merged(ws, "A1:E1", border=False)
-        style(ws, "A1", "表:医保网上办事大厅", size=9, align="left", valign="bottom", border=False)
-        merged(ws, "A2:L2", border=False)
-        style(ws, "A2", "单位缴费明细表", size=14, align="center", valign="bottom", border=False)
+        # 与官方样张页眉一致：行 1 留空作顶部间距，行 2 放小抬头与居中标题且顶端平齐
+        # （官方两者文字顶都在 y≈20.5pt）；标题居中于 F:G 两列（中心与官方差约 0.6mm）。
+        merged(ws, "A2:C2", border=False)
+        style(ws, "A2", "表:医保网上办事大厅", size=9, align="left", valign="top", border=False)
+        merged(ws, "F2:G2", border=False)
+        style(ws, "F2", "单位缴费明细表", size=14, align="center", valign="top", border=False)
     merged(ws, "A3:C3", border=False)
     style(ws, "A3", "单位编号：", size=9, align="left", border=False)
     merged(ws, "E3:H3", border=False)

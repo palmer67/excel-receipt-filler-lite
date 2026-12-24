@@ -67,6 +67,29 @@ def test_medical_and_maternity_detail_presets_are_independent():
         assert medical.get(key) == maternity.get(key), key
 
 
+def test_detail_template_first_page_header_matches_official_positions():
+    _, workbook_path = detail_config()
+    book = load_workbook(workbook_path)
+    first = book["首页"]
+    # 对齐官方样张：行 1 留空作顶部间距，小抬头与居中标题在行 2 顶端平齐
+    assert first["A1"].value is None
+    assert first["A2"].value == "表:医保网上办事大厅"
+    assert first["F2"].value == "单位缴费明细表"
+    assert first["A2"].alignment.horizontal == "left" and first["A2"].alignment.vertical == "top"
+    assert first["F2"].alignment.horizontal == "center" and first["F2"].alignment.vertical == "top"
+    merged = {str(item) for item in first.merged_cells.ranges}
+    assert "A2:C2" in merged and "F2:G2" in merged
+    # 页眉三行总高保持 70.5pt，表格顶位置不动
+    assert sum(first.row_dimensions[r].height for r in (1, 2, 3)) == pytest.approx(70.5)
+    # 单位信息仍在第 3 行（与模板 JSON 的 fields 坐标 A3 / E3 一致）
+    assert first["A3"].value == "单位编号："
+    assert first["E3"].value == "单位名称："
+    # 续页不重复小抬头与标题
+    nxt = book["续页"]
+    assert nxt["A2"].value is None and nxt["F2"].value is None
+    book.close()
+
+
 def test_maternity_preset_reads_mapped_columns_end_to_end(tmp_path):
     config, template_path = load_template(ROOT / "templates" / "生育缴费明细.json")
     records = [
