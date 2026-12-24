@@ -14,6 +14,7 @@ from __future__ import annotations
 from copy import copy
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import uuid
 
 from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
@@ -24,6 +25,12 @@ from .pdf_export import convert_excel_to_pdf, normalize_hairline_strokes
 from .workbooks import fit_font_size
 
 MONEY_FORMAT_HINT = ("0.00", "#,##0")
+FILE_CHECK_CODE_FIELD = "文件检验码"
+
+
+def generate_file_check_code() -> str:
+    """文件检验码：UUID v4 去掉横杠并转大写（32 位十六进制，与官方样式一致）。"""
+    return uuid.uuid4().hex.upper()
 
 
 def resolve_workbook_path(config: dict, template_path) -> Path:
@@ -208,6 +215,10 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
             merged_meta[alias] = merged_meta.get(source, "")
     meta_values = {key: merged_meta.get(key, "") for key in
                    (*fields.keys(), *first_fields.keys(), *tail_fields.keys())}
+    # 文件检验码留空时按 UUID v4 自动生成（32 位大写、无横杠）；手填指定值仍优先保留。
+    if (FILE_CHECK_CODE_FIELD in meta_values
+            and not str(meta_values.get(FILE_CHECK_CODE_FIELD) or "").strip()):
+        meta_values[FILE_CHECK_CODE_FIELD] = generate_file_check_code()
 
     workbook_path = resolve_workbook_path(config, template_path)
     if not workbook_path.is_file():

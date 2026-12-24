@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -435,6 +436,8 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert first["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
     # 中间页删除合计行与两行签名（trailing_rows=2）
     assert first["A11"].value == "1" and first["A24"].value == "14"
+    assert not any(cell.value and ("或访问" in str(cell.value) or "zwfw.rst.fujian.gov.cn" in str(cell.value))
+                   for row in first.iter_rows() for cell in row)
     # 本期正常缴费基数 E 列按金额格式写入：整数也带两位小数（4000 → 4000.00），且存为数值而非文本
     assert first["E11"].number_format == "0.00" and float(first["E11"].value) == 4000.0
     assert not isinstance(first["E11"].value, str) and first["E14"].number_format == "0.00"
@@ -494,23 +497,51 @@ def test_social_workbook_empty_first_fields_when_meta_blank(tmp_path):
         {"单位名称": "合成公司"})
     book = load_workbook(destination)
     first = book["第1页"]
-    # 未填期间时标题只剩 suffix；未填检验码时只剩 prefix；险种类型取模板 meta 默认
+    # 未填期间时标题只剩 suffix；文件检验码留空时自动生成 UUID v4（32 位大写无横杠）；险种类型取模板 meta 默认
     assert first["A2"].value == "社会保险缴费明细表"
-    assert first["A3"].value == "文件检验码："
+    code = first["A3"].value
+    assert re.fullmatch(r"文件检验码：[0-9A-F]{32}", code)
+    assert code.split("：", 1)[1][12] == "4" and code.split("：", 1)[1][16] in "89AB"
     assert first["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
     assert first["A8"].value == "单位名称：合成公司"
     book.close()
 
 
+def test_file_check_code_auto_generates_uuid4_without_hyphens(tmp_path):
+    """文件检验码留空时按 UUID v4 生成 32 位大写无横杠；手填值优先保留。"""
+    config, template_path = social_config()
+    codes = []
+    for name in ("一", "二"):
+        destination = tmp_path / f"{name}.xlsx"
+        detail_workbook.build_detail_workbook(
+            social_rows(2), config, template_path, destination, {"单位名称": "合成公司"})
+        book = load_workbook(destination)
+        value = book["第1页"]["A3"].value
+        book.close()
+        assert re.fullmatch(r"文件检验码：[0-9A-F]{32}", value)
+        raw = value.split("：", 1)[1]
+        assert raw[12] == "4" and raw[16] in "89AB"  # UUID v4 的版本位与变体位
+        codes.append(raw)
+    assert codes[0] != codes[1]  # 每次导出独立生成
+
+    destination = tmp_path / "custom.xlsx"
+    detail_workbook.build_detail_workbook(
+        social_rows(2), config, template_path, destination,
+        {"单位名称": "合成公司", "文件检验码": "CUSTOM123"})
+    book = load_workbook(destination)
+    assert book["第1页"]["A3"].value == "文件检验码：CUSTOM123"
+    book.close()
+
+
 def test_social_template_header_layout_fonts_and_borders_match_official():
-    """首页行高/字体保证标题与左上三行完整且宽度贴近官方；边框 hair；右侧标签用微移空格对齐。"""
+    """首页行高/字体保证标题与左上两行完整且宽度贴近官方；无网址行；边框 hair；右侧标签用微移空格对齐。"""
     for name in ("养老缴费明细", "工伤缴费明细"):
         config, template_path = social_config(name)
         book = load_workbook(template_path)
         first = book["首页"]
         heights = {r: first.row_dimensions[r].height for r in range(1, 9)}
-        # 行 3 = STSong 9.8pt（需 ≥12.3）、行 4 = 宋体 10pt（需 ≥12.05）、行 5 = Times 9.8pt URL（需 ≥12.7）
-        assert heights[3] >= 12.9 and heights[4] >= 12.2 and heights[5] >= 12.9, name
+        # 行 3 = STSong 9.8pt（需 ≥12.3）、行 4 = 宋体 10pt（需 ≥12.05）、行 5 空行保留原高度 13.0
+        assert heights[3] >= 12.9 and heights[4] >= 12.2 and heights[5] == pytest.approx(13.0, abs=0.05), name
         # 标题底对齐行 2 底部：行 1 + 行 2 保持 67.5pt，标题垂直位置不变
         assert heights[1] + heights[2] == pytest.approx(67.5)
         # 行 1–8 合计保持 162.75pt，表格顶线位置不变
@@ -520,12 +551,16 @@ def test_social_template_header_layout_fonts_and_borders_match_official():
         assert heights[6] == pytest.approx(8.4, abs=0.05)
         assert heights[7] == pytest.approx(20.0, abs=0.05)
         assert heights[8] == pytest.approx(28.65, abs=0.05)
-        # 左上三行按官方比例宽度选字体，校验码 / URL 行字号 9.8 防止右端顶到 16pt 标题左端
+        # 左上两行：校验码行 STSong 9.8 防止右端顶到 16pt 标题左端，真伪提示宋体 10pt；
+        # 原第 3 行网址「或访问 https://…」已去掉：A5 为空、不合并，模板里不再出现该网址
         assert first["A3"].font.name == "STSong" and first["A3"].font.sz == 9.8
         assert first["A4"].font.name == "宋体" and first["A4"].font.sz == 10
-        assert first["A5"].font.name == "Times New Roman" and first["A5"].font.sz == 9.8
-        # 经办机构标签跨行 5–6 合并：首页底部对齐（落 y≈103），续页垂直居中（落 y≈45）
+        assert first["A5"].value is None
         merged = {str(item) for item in first.merged_cells.ranges}
+        assert "A5:E5" not in merged
+        assert not any(cell.value and ("或访问" in str(cell.value) or "zwfw.rst.fujian.gov.cn" in str(cell.value))
+                       for row in first.iter_rows() for cell in row)
+        # 经办机构标签跨行 5–6 合并：首页底部对齐（落 y≈103），续页垂直居中（落 y≈45）
         assert "K5:N6" in merged and "K6:N6" not in merged
         assert first["K5"].value == SOCIAL_SHIFT + "经办机构(签章)："
         assert first["K5"].alignment.vertical == "bottom"

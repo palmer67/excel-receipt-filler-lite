@@ -23,19 +23,13 @@ COLS = "ABCDEFGHIJKLMN"
 THIN = Side(style="hair", color="000000")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FONT = "宋体"
-# 左上三行按官方 STSong-Light 的比例宽度排版：宋体在 WPS 里把 ASCII 一律按半个汉字宽导出，
-# 网址行会比官方宽 50pt 伸到标题下方、校验码行也会越过标题起点；改用与官方字形最接近的字体：
-# 第 1 行 STSong（华文宋体，同官方 STSong-Light），第 3 行 Times New Roman（中文回退宋体），
-# 第 2 行纯中文保持宋体。
+# 左上两行字体：第 1 行（文件检验码）用 STSong（华文宋体，同官方 STSong-Light 比例宽度；
+# 宋体在 WPS 里把 ASCII 一律按半字宽导出，会比官方宽并越过标题起点），
+# 第 2 行「此件真伪…」纯中文保持宋体。原第 3 行网址已去掉，行 5 留空占位保持其它行位置不变。
 FONT_SONG = "STSong"
-FONT_LATIN = "Times New Roman"
-# 字号微调（官方三行都是 10pt，但 WPS 里 STSong 的 ASCII 比官方 STSong-Light 略宽：
-# 32 位检验码行 10pt 宽 217.6 vs 官方 214.4，右端 253.0 越过 16pt 标题左端 250.4 约 2.6pt，
-# 放大看“尾号 607”会顶到标题“2026”下方。缩到 9.8 后行宽≈213.3、右端≈248.7，
-# 落在标题左端之前约 1.7pt，与官方“刚好相接不重叠”（249.4 vs 249.0）接近；
-# URL 行 10pt 宽 193.8 vs 官方 190.7，缩到 9.8 后右端≈227，贴近官方 225.7。
+# 字号微调（校验码行官方 10pt，但 WPS 里 STSong 的 ASCII 比官方 STSong-Light 略宽：
+# 32 位检验码行 10pt 时行宽偏大，缩到 9.8 后右端不再顶到 16pt 标题左端）。
 CODE_FONT_SIZE = 9.8
-URL_FONT_SIZE = 9.8
 # 官方原 PDF 右侧标签（经办机构/经办日期/险种类型）起点 x=609，K 列从 600 开始；
 # WPS 会裁掉单元格文本开头的普通空格/全角空格，用 en space + thin space 微移 +7.7pt 对齐到 609.25。
 RIGHT_LABEL_SHIFT = "\u2002\u2009"
@@ -58,7 +52,7 @@ DEFAULTS = {
     #   的上沿完整落在单元格裁剪区内，不被 WPS 裁掉）；
     # - 行 3 = 13.0：STSong 10pt 墨迹高 9.25、距行顶 3.4，行裁剪区需 ≥12.65；
     # - 行 4 = 12.2：宋体 10pt 纯中文行，需 ≥12.05；
-    # - 行 5 = 13.0：Times New Roman 9.8pt 含 URL 下伸部，需 ≥12.7；
+    # - 行 5 = 13.0：空行（原网址行已去掉，保留高度使 K5:N6 与下方行位置不变）；
     # - 行 6 = 8.4：K5:N6 底部对齐的“经办机构(签章)”底边落在 115.5（官方 y≈103 起），
     #   同时行 7 起点上提到 115.5（原 120.75）；
     # - 行 7 = 20.0：社保编码 / 经办日期由 top 改垂直居中，落在 y≈120（官方 120）；
@@ -191,17 +185,14 @@ def build_sheet(ws, first: bool, params):
         # 标题：16pt 居中于表格宽（A:N = 20..800pt，中心 410 与官方 409 一致）
         merged(ws, "A2:N2", border=False)
         style(ws, "A2", None, size=16, align="center", valign="bottom", border=False)
-        # 左上小字三行：缩进 1 级（官方 x≈35）；字体见 FONT_SONG / FONT_LATIN 注释，
-        # 校验码行 / URL 行的字号见 CODE_FONT_SIZE / URL_FONT_SIZE（避免右端顶到标题左端）
+        # 左上小字两行：缩进 1 级（官方 x≈35）；校验码行字体/字号见 FONT_SONG / CODE_FONT_SIZE
+        # （避免右端顶到标题左端）；原网址行已去掉，A5 不再写内容也不合并。
         merged(ws, "A3:E3", border=False)
         style(ws, "A3", None, size=CODE_FONT_SIZE, align="left", valign="top", border=False,
               indent=1, font_name=FONT_SONG)
         merged(ws, "A4:E4", border=False)
         style(ws, "A4", "此件真伪，可通扫描上方二维码进行校验", size=10, align="left",
               valign="top", border=False, indent=1)
-        merged(ws, "A5:E5", border=False)
-        style(ws, "A5", "或访问https://zwfw.rst.fujian.gov.cn/#/authorize", size=URL_FONT_SIZE,
-              align="left", valign="top", border=False, indent=1, font_name=FONT_LATIN)
 
     # 经办机构(签章)：静态标签（不画章），跨行 5–6 合并。
     # 首页行 6 压到 8.4 后若仍垂直居中，标签会被拉到 y≈100（官方 103），改底部对齐落到 y≈103；
