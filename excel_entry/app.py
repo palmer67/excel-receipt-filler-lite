@@ -176,7 +176,7 @@ def persist_bundled_template(source_path, user_template_root):
     target_config = target_directory / source_path.name
     if not target_config.exists():
         shutil.copy2(source_path, target_config)
-    if source_config.get("kind") != "detail":
+    if source_config.get("workbook"):
         target_workbook = target_directory / source_config["workbook"]
         if not target_workbook.exists():
             shutil.copy2(source_path.parent / source_config["workbook"], target_workbook)
