@@ -82,14 +82,16 @@ def normalize_page_scope(page_mode="all", page_number=None) -> tuple[str, int | 
     raise ValueError(f"不支持的叠图范围：{page_mode}")
 
 
-def list_pdfs(directory) -> list[Path]:
-    """目录下顶层的 PDF 文件，按文件名排序。"""
-    folder = Path(directory)
-    if not folder.is_dir():
+def list_pdfs(source) -> list[Path]:
+    """PDF 来源：可传文件夹（取顶层 PDF，按文件名排序）或单个 PDF 文件。"""
+    path = Path(source)
+    if path.is_file():
+        return [path] if path.suffix.lower() == ".pdf" else []
+    if not path.is_dir():
         return []
-    return sorted((path for path in folder.iterdir()
-                   if path.is_file() and path.suffix.lower() == ".pdf" and not path.name.startswith("~$")),
-                  key=lambda path: path.name.lower())
+    return sorted((item for item in path.iterdir()
+                   if item.is_file() and item.suffix.lower() == ".pdf" and not item.name.startswith("~$")),
+                  key=lambda item: item.name.lower())
 
 
 def _stamp_pdf_normalized(source: Path, destination: Path, overlays: list[dict],
@@ -144,15 +146,24 @@ def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=
     """批量为 pdf_dir 顶层每份 PDF 叠图（每页或指定页），输出到 output_dir。"""
     source = Path(pdf_dir).resolve()
     destination = Path(output_dir).resolve()
-    if not source.is_dir():
-        raise ValueError(f"PDF 文件夹不存在：{pdf_dir}")
-    if source == destination:
+    if source.is_file():
+        if source.suffix.lower() != ".pdf":
+            raise ValueError(f"请选择 PDF 文件或包含 PDF 的文件夹：{pdf_dir}")
+        pdfs = [source]
+        source_dir = source.parent
+    elif source.is_dir():
+        pdfs = list_pdfs(source)
+        source_dir = source
+    else:
+        raise ValueError(f"PDF 文件夹或文件不存在：{pdf_dir}")
+    if not pdfs:
+        raise ValueError("所选 PDF 文件夹里没有 PDF 文件")
+    if destination == source_dir:
+        if source.is_file():
+            raise ValueError("输出目录不能与 PDF 所在目录相同，请选择新目录")
         raise ValueError("输出目录不能与 PDF 源目录相同，请选择新目录")
     configs = normalize_overlay_configs(overlays)
     scope = normalize_page_scope(page_mode, page_number)
-    pdfs = list_pdfs(source)
-    if not pdfs:
-        raise ValueError("所选 PDF 文件夹里没有 PDF 文件")
     destination.mkdir(parents=True, exist_ok=True)
     results = []
     for index, pdf in enumerate(pdfs, 1):

@@ -182,3 +182,19 @@ def test_render_preview_uses_selected_page_and_overlay(tmp_path):
     assert sample[0] > 180 and sample[1] < 120
     with pytest.raises(ValueError, match="不存在第 3 页"):
         pdf_stamp.render_preview(source, [], page_number=3)
+
+
+def test_stamp_single_pdf_file_source(tmp_path):
+    png = make_alpha_png(tmp_path / "logo.png")
+    source = make_pdf(tmp_path / "single.pdf", pages=2)
+    original = source.read_bytes()
+    overlay = [{"image": str(png), "x": 5, "y": 5, "width": 15, "height": 15}]
+    output = tmp_path / "out"
+
+    summary = pdf_stamp.stamp_directory(source, output, overlay)
+    assert summary["total"] == 1 and summary["success"] == 1 and summary["failed"] == 0
+    assert summary["pages"] == 2 and summary["stamped_pages"] == 2
+    assert (output / "single.pdf").is_file()
+    assert source.read_bytes() == original
+    with pytest.raises(ValueError, match="不能与 PDF 所在目录相同"):
+        pdf_stamp.stamp_directory(source, tmp_path, overlay)

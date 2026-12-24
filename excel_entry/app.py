@@ -565,7 +565,7 @@ class App(tk.Tk):
                  font=(FONT_FAMILY, 9)).pack(side="right")
 
     def _build_stamp_tab(self):
-        """「PDF 叠图」页签：批量给每份 PDF 叠加固定透明图片，另存到新目录。"""
+        """「PDF 叠图」页签：批量给每份 PDF（或单个 PDF）叠加固定透明图片，另存到新目录。"""
         self.stamp_pdf_dir = tk.StringVar(value="")
         self.stamp_output_dir = tk.StringVar(value="")
         self.stamp_scope = tk.StringVar(value="all")
@@ -578,27 +578,43 @@ class App(tk.Tk):
 
         tk.Label(self.stamp_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9),
                  justify="left", anchor="w", wraplength=1000,
-                 text="把统一的透明图片批量叠加到文件夹内每份 PDF 上，输出到新目录（不修改原 PDF）。"
-                      "坐标与尺寸单位为毫米，原点在页面左上角；可选每页都放或只放在指定页。").pack(fill="x", pady=(0, 10))
+                 text="把统一的透明图片批量叠加到所选文件夹内每份 PDF（也可只选一个 PDF 文件测试），输出到新目录"
+                      "（不修改原 PDF）。坐标与尺寸单位为毫米，原点在页面左上角；可选每页都放或只放在指定页。").pack(fill="x", pady=(0, 10))
         body = tk.Frame(self.stamp_tab, bg=WINDOW_BG)
         body.pack(fill="both", expand=True)
+        # 先固定右侧预览宽度，保证窗口较窄时预览也不会被挤出可视区域
+        preview_card = tk.Frame(body, bg=PANEL_BG, width=318, highlightbackground=BORDER, highlightthickness=1)
+        preview_card.pack(side="right", fill="y", padx=(14, 0))
+        preview_card.pack_propagate(False)
+        tk.Label(preview_card, text="放置预览", bg=PANEL_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=12, pady=(10, 6))
+        self.stamp_preview_widget = tk.Label(preview_card, bg=PANEL_BG, fg=MUTED, font=BODY_FONT,
+                                             justify="center", wraplength=286)
+        self.stamp_preview_widget.pack(padx=12, pady=(0, 6))
+        tk.Label(preview_card, textvariable=self.stamp_preview_label, bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 8), justify="left", anchor="w", wraplength=290).pack(
+            anchor="w", padx=12, pady=(0, 10))
+
         left = tk.Frame(body, bg=WINDOW_BG)
         left.pack(side="left", fill="both", expand=True)
-
         dirs = tk.Frame(left, bg=WINDOW_BG)
         dirs.pack(fill="x", pady=(0, 8))
         dirs.columnconfigure(1, weight=1)
-        tk.Label(dirs, text="PDF 文件夹", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(
+        tk.Label(dirs, text="PDF 来源", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(
             row=0, column=0, sticky="w", pady=4)
-        Entry(dirs, textvariable=self.stamp_pdf_dir, width=46, bg=WINDOW_BG).grid(
+        Entry(dirs, textvariable=self.stamp_pdf_dir, width=30, bg=WINDOW_BG).grid(
             row=0, column=1, sticky="ew", padx=(10, 8), pady=4)
-        Button(dirs, text="选择…", command=self.choose_stamp_pdf_dir, kind="secondary",
-               bg=WINDOW_BG, height=28).grid(row=0, column=2, pady=4)
+        source_buttons = tk.Frame(dirs, bg=WINDOW_BG)
+        source_buttons.grid(row=0, column=2, pady=4)
+        Button(source_buttons, text="选文件夹…", command=self.choose_stamp_pdf_dir, kind="secondary",
+               bg=WINDOW_BG, height=28).pack(side="left")
+        Button(source_buttons, text="选单个 PDF…", command=self.choose_stamp_pdf_file, kind="secondary",
+               bg=WINDOW_BG, height=28).pack(side="left", padx=(6, 0))
         tk.Label(dirs, text="输出目录", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(
             row=1, column=0, sticky="w", pady=4)
-        Entry(dirs, textvariable=self.stamp_output_dir, width=46, bg=WINDOW_BG).grid(
+        Entry(dirs, textvariable=self.stamp_output_dir, width=30, bg=WINDOW_BG).grid(
             row=1, column=1, sticky="ew", padx=(10, 8), pady=4)
-        Button(dirs, text="选择…", command=self.choose_stamp_output_dir, kind="secondary",
+        Button(dirs, text="选目录…", command=self.choose_stamp_output_dir, kind="secondary",
                bg=WINDOW_BG, height=28).grid(row=1, column=2, pady=4)
 
         scope_row = tk.Frame(left, bg=WINDOW_BG)
@@ -611,12 +627,12 @@ class App(tk.Tk):
         tk.Radiobutton(scope_row, text="只放在第", variable=self.stamp_scope, value="single",
                        command=self.schedule_stamp_preview, **radio_style).pack(side="left", padx=(12, 4))
         Entry(scope_row, textvariable=self.stamp_page, width=5, bg=WINDOW_BG).pack(side="left")
-        tk.Label(scope_row, text="页（从 1 开始；该页不存在的 PDF 会记为失败）", bg=WINDOW_BG,
+        tk.Label(scope_row, text="页（从 1 开始）", bg=WINDOW_BG,
                  fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left", padx=(5, 0))
 
         images_head = tk.Frame(left, bg=WINDOW_BG)
         images_head.pack(fill="x", pady=(2, 4))
-        tk.Label(images_head, text="叠加图片（每张图在所有目标页的同一位置各叠一次）", bg=WINDOW_BG,
+        tk.Label(images_head, text="叠加图片（每张图在目标页的同一位置各叠一次）", bg=WINDOW_BG,
                  fg=TEXT, font=BODY_FONT).pack(side="left")
         Button(images_head, text="添加图片", command=self.add_stamp_row, kind="secondary",
                bg=WINDOW_BG, height=28).pack(side="right")
@@ -629,17 +645,6 @@ class App(tk.Tk):
                bg=WINDOW_BG, height=32).pack(side="left")
         tk.Label(actions, text="输出到新目录，源 PDF 保持不变", bg=WINDOW_BG, fg=MUTED,
                  font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 0))
-
-        preview_card = tk.Frame(body, bg=PANEL_BG, highlightbackground=BORDER, highlightthickness=1)
-        preview_card.pack(side="right", fill="y", padx=(14, 0))
-        tk.Label(preview_card, text="位置预览", bg=PANEL_BG, fg=TEXT_STRONG,
-                 font=(FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=12, pady=(10, 6))
-        self.stamp_preview_widget = tk.Label(preview_card, bg=PANEL_BG, fg=MUTED, font=BODY_FONT,
-                                             justify="center", wraplength=280)
-        self.stamp_preview_widget.pack(padx=12, pady=(0, 6))
-        tk.Label(preview_card, textvariable=self.stamp_preview_label, bg=PANEL_BG, fg=MUTED,
-                 font=(FONT_FAMILY, 8), justify="left", anchor="w", wraplength=290).pack(
-            anchor="w", padx=12, pady=(0, 10))
 
     def add_stamp_row(self, data=None):
         data = data if isinstance(data, dict) else {}
@@ -654,14 +659,14 @@ class App(tk.Tk):
         label_var = tk.StringVar()
         tk.Label(frame, textvariable=label_var, bg=WINDOW_BG, fg=MUTED, width=5, anchor="w",
                  font=(FONT_FAMILY, 9)).grid(row=0, column=0, sticky="w")
-        Entry(frame, textvariable=image_var, width=15, bg=WINDOW_BG).grid(
+        Entry(frame, textvariable=image_var, width=13, bg=WINDOW_BG).grid(
             row=0, column=1, sticky="ew", padx=(2, 4))
         row = {"frame": frame, "label_var": label_var, "image": image_var, "x": x_var,
                "y": y_var, "width": width_var, "height": height_var}
         Button(frame, text="选择…", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
                bg=WINDOW_BG, height=28).grid(row=0, column=2, padx=(0, 6))
-        for offset, (key, text, width) in enumerate((("x", "X", 5), ("y", "Y", 5),
-                                                      ("width", "宽", 5), ("height", "高", 5))):
+        for offset, (key, text, width) in enumerate((("x", "X", 4), ("y", "Y", 4),
+                                                      ("width", "宽", 4), ("height", "高", 4))):
             column = 3 + offset * 2
             tk.Label(frame, text=text, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).grid(
                 row=0, column=column, padx=(2, 2))
@@ -732,6 +737,14 @@ class App(tk.Tk):
             self.schedule_stamp_preview()
             self.save_stamp_settings()
 
+    def choose_stamp_pdf_file(self):
+        path = filedialog.askopenfilename(parent=self, title="选择单个 PDF 文件（测试用）",
+                                          filetypes=[("PDF 文件", "*.pdf")])
+        if path:
+            self.stamp_pdf_dir.set(str(Path(path).resolve()))
+            self.schedule_stamp_preview()
+            self.save_stamp_settings()
+
     def choose_stamp_output_dir(self):
         directory = filedialog.askdirectory(parent=self, title="选择输出目录（不修改源 PDF）")
         if directory:
@@ -776,18 +789,35 @@ class App(tk.Tk):
                 self.stamp_preview_label.set("")
                 return
         pdf_path = None
-        label = "A4 空白页预览（选择 PDF 文件夹后显示第一份 PDF）"
-        directory = self.stamp_pdf_dir.get().strip()
-        if directory and Path(directory).is_dir():
-            pdfs = list_pdfs(directory)
+        label = "A4 空白页预览（选择 PDF 文件或文件夹后显示实际页面）"
+        source_text = self.stamp_pdf_dir.get().strip()
+        if source_text:
+            source_path = Path(source_text)
+            pdfs = list_pdfs(source_path) if source_path.exists() else []
             if pdfs:
                 pdf_path = pdfs[0]
                 label = (f"预览：{pdfs[0].name} · 第 {page_number} 页" if scope == "single"
                          else f"预览：{pdfs[0].name} · 第 1 页（每页都放）")
+            elif source_path.is_file():
+                label = "所选文件不是 PDF，按 A4 空白页预览"
+            elif source_path.is_dir():
+                label = "文件夹里没有 PDF，按 A4 空白页预览"
             else:
-                label = "目录里没有 PDF，按 A4 空白页预览"
+                label = "路径不存在，按 A4 空白页预览"
+        overlays = self.stamp_config()["overlays"]
+        has_overlay = False
+        for item in overlays:
+            try:
+                if (item["image"] and Path(item["image"]).is_file()
+                        and float(item["width"]) > 0 and float(item["height"]) > 0):
+                    has_overlay = True
+                    break
+            except (ValueError, TypeError):
+                continue
+        if not has_overlay:
+            label += " · 填好图片与宽/高后显示叠图效果"
         try:
-            image = render_preview(pdf_path, self.stamp_config()["overlays"], max_width=290,
+            image = render_preview(pdf_path, overlays, max_width=286,
                                    max_height=410, page_number=page_number)
             self._stamp_preview_photo = ImageTk.PhotoImage(image)
             self.stamp_preview_widget.configure(image=self._stamp_preview_photo, text="")
@@ -802,7 +832,7 @@ class App(tk.Tk):
             return
         config = self.stamp_config()
         if not config["pdf_dir"] or not config["output_dir"]:
-            show_warning("请选择目录", "请先选择 PDF 文件夹和输出目录。", parent=self)
+            show_warning("请选择来源与输出", "请先选择 PDF 来源（文件夹或单个 PDF）和输出目录。", parent=self)
             return
         if not config["overlays"]:
             show_warning("请添加图片", "请至少添加一张要叠加的图片。", parent=self)
@@ -815,14 +845,15 @@ class App(tk.Tk):
             show_warning("叠图参数有误", str(exc), parent=self)
             return
         source, output = Path(config["pdf_dir"]).resolve(), Path(config["output_dir"]).resolve()
-        if not source.is_dir():
-            show_warning("目录无效", f"PDF 文件夹不存在：{source}", parent=self)
+        if not source.exists():
+            show_warning("来源无效", f"PDF 文件或文件夹不存在：{source}", parent=self)
             return
-        if source == output:
-            show_warning("输出目录无效", "输出目录不能与 PDF 源目录相同，请选择新目录。", parent=self)
+        source_dir = source.parent if source.is_file() else source
+        if output == source_dir:
+            show_warning("输出目录无效", "输出目录不能与 PDF 所在目录相同，请选择新目录。", parent=self)
             return
         if not list_pdfs(source):
-            show_warning("没有 PDF", "所选 PDF 文件夹里没有 PDF 文件。", parent=self)
+            show_warning("没有 PDF", "所选路径里没有 PDF 文件。", parent=self)
             return
         self.save_stamp_settings()
         overlays = config["overlays"]
