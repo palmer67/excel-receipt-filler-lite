@@ -570,18 +570,18 @@ class App(tk.Tk):
         """「PDF 叠图」页签：批量给每份 PDF（或单个 PDF）叠加固定透明图片，另存到新目录。"""
         self.stamp_pdf_dir = tk.StringVar(value="")
         self.stamp_output_dir = tk.StringVar(value="")
-        self.stamp_scope = tk.StringVar(value="all")
-        self.stamp_page = tk.StringVar(value="1")
+        self.stamp_preview_page = tk.StringVar(value="1")
         self.stamp_overlays: list[dict] = []
         self.stamp_preview_label = tk.StringVar(value="")
         self._stamp_preview_photo = None
         self._stamp_preview_job = None
-        self.stamp_page.trace_add("write", lambda *_: self.schedule_stamp_preview())
+        self.stamp_preview_page.trace_add("write", lambda *_: self.schedule_stamp_preview())
 
         tk.Label(self.stamp_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9),
                  justify="left", anchor="w", wraplength=1000,
                  text="把统一的透明图片批量叠加到所选文件夹内每份 PDF（也可只选一个 PDF 文件测试），输出到新目录"
-                      "（不修改原 PDF）。坐标与尺寸单位为毫米，原点在页面左上角；可选每页都放或只放在指定页。").pack(fill="x", pady=(0, 10))
+                      "（不修改原 PDF）。坐标与尺寸单位为毫米，原点在页面左上角；每张图可单独设置放置页"
+                      "（「仅第」留空 = 每页都放，填页码 = 只放该页）。").pack(fill="x", pady=(0, 10))
         body = tk.Frame(self.stamp_tab, bg=WINDOW_BG)
         body.pack(fill="both", expand=True)
         # 先固定右侧预览宽度，保证窗口较窄时预览也不会被挤出可视区域
@@ -595,7 +595,15 @@ class App(tk.Tk):
         self.stamp_preview_widget.pack(padx=12, pady=(0, 6))
         tk.Label(preview_card, textvariable=self.stamp_preview_label, bg=PANEL_BG, fg=MUTED,
                  font=(FONT_FAMILY, 8), justify="left", anchor="w", wraplength=290).pack(
-            anchor="w", padx=12, pady=(0, 10))
+            anchor="w", padx=12, pady=(0, 6))
+        preview_page_row = tk.Frame(preview_card, bg=PANEL_BG)
+        preview_page_row.pack(anchor="w", padx=12, pady=(0, 10))
+        tk.Label(preview_page_row, text="预览第", bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 8)).pack(side="left")
+        Entry(preview_page_row, textvariable=self.stamp_preview_page, width=4, bg=PANEL_BG).pack(
+            side="left", padx=4)
+        tk.Label(preview_page_row, text="页（只影响预览，不改导出）", bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 8)).pack(side="left")
 
         left = tk.Frame(body, bg=WINDOW_BG)
         left.pack(side="left", fill="both", expand=True)
@@ -619,23 +627,10 @@ class App(tk.Tk):
         Button(dirs, text="选目录…", command=self.choose_stamp_output_dir, kind="secondary",
                bg=WINDOW_BG, height=28).grid(row=1, column=2, pady=4)
 
-        scope_row = tk.Frame(left, bg=WINDOW_BG)
-        scope_row.pack(fill="x", pady=(0, 8))
-        tk.Label(scope_row, text="叠图范围", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
-        radio_style = dict(bg=WINDOW_BG, fg=TEXT, activebackground=WINDOW_BG, activeforeground=TEXT,
-                           selectcolor=PANEL_BG, highlightthickness=0, bd=0, font=BODY_FONT)
-        tk.Radiobutton(scope_row, text="每页都放", variable=self.stamp_scope, value="all",
-                       command=self.schedule_stamp_preview, **radio_style).pack(side="left", padx=(10, 4))
-        tk.Radiobutton(scope_row, text="只放在第", variable=self.stamp_scope, value="single",
-                       command=self.schedule_stamp_preview, **radio_style).pack(side="left", padx=(12, 4))
-        Entry(scope_row, textvariable=self.stamp_page, width=5, bg=WINDOW_BG).pack(side="left")
-        tk.Label(scope_row, text="页（从 1 开始）", bg=WINDOW_BG,
-                 fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left", padx=(5, 0))
-
         images_head = tk.Frame(left, bg=WINDOW_BG)
         images_head.pack(fill="x", pady=(2, 4))
-        tk.Label(images_head, text="叠加图片（每张图在目标页的同一位置各叠一次）", bg=WINDOW_BG,
-                 fg=TEXT, font=BODY_FONT).pack(side="left")
+        tk.Label(images_head, text="叠加图片（每张图可单独设置放置页：留空 = 每页都放，填数字 = 只放该页）",
+                 bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
         Button(images_head, text="添加图片", command=self.add_stamp_row, kind="secondary",
                bg=WINDOW_BG, height=28).pack(side="right")
         self.stamp_rows_frame = tk.Frame(left, bg=WINDOW_BG)
@@ -655,6 +650,8 @@ class App(tk.Tk):
         y_var = tk.StringVar(value="0" if data.get("y") is None else str(data.get("y")))
         width_var = tk.StringVar(value="" if data.get("width") is None else str(data.get("width")))
         height_var = tk.StringVar(value="" if data.get("height") is None else str(data.get("height")))
+        raw_page = data.get("page")
+        page_var = tk.StringVar(value="" if raw_page is None else str(raw_page).strip())
         frame = tk.Frame(self.stamp_rows_frame, bg=WINDOW_BG)
         frame.pack(fill="x", pady=2)
         frame.columnconfigure(1, weight=1)
@@ -664,21 +661,27 @@ class App(tk.Tk):
         Entry(frame, textvariable=image_var, width=13, bg=WINDOW_BG).grid(
             row=0, column=1, sticky="ew", padx=(2, 4))
         row = {"frame": frame, "label_var": label_var, "image": image_var, "x": x_var,
-               "y": y_var, "width": width_var, "height": height_var}
+               "y": y_var, "width": width_var, "height": height_var, "page": page_var}
         Button(frame, text="选择…", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
                bg=WINDOW_BG, height=28).grid(row=0, column=2, padx=(0, 6))
-        for offset, (key, text, width) in enumerate((("x", "X", 4), ("y", "Y", 4),
-                                                      ("width", "宽", 4), ("height", "高", 4))):
+        for offset, (key, text, width) in enumerate((("x", "X", 5), ("y", "Y", 5),
+                                                      ("width", "宽", 5), ("height", "高", 5))):
             column = 3 + offset * 2
             tk.Label(frame, text=text, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).grid(
                 row=0, column=column, padx=(2, 2))
             Entry(frame, textvariable=row[key], width=width, bg=WINDOW_BG).grid(
                 row=0, column=column + 1)
+        # 单图放置页：留空=每页都放，填页码=只放该页（多张图可各自不同）
+        tk.Label(frame, text="仅第", bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).grid(
+            row=0, column=11, padx=(6, 2))
+        Entry(frame, textvariable=page_var, width=3, bg=WINDOW_BG).grid(row=0, column=12)
+        tk.Label(frame, text="页", bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).grid(
+            row=0, column=13, padx=(2, 4))
         Button(frame, text="删除", command=lambda r=row: self.remove_stamp_row(r), kind="quiet",
-               bg=WINDOW_BG, height=28).grid(row=0, column=11, padx=(6, 0))
+               bg=WINDOW_BG, height=28).grid(row=0, column=14, padx=(6, 0))
         self.stamp_overlays.append(row)
         self.renumber_stamp_rows()
-        for variable in (image_var, x_var, y_var, width_var, height_var):
+        for variable in (image_var, x_var, y_var, width_var, height_var, page_var):
             variable.trace_add("write", lambda *_: self.schedule_stamp_preview())
         self.schedule_stamp_preview()
 
@@ -702,10 +705,11 @@ class App(tk.Tk):
         for row in self.stamp_overlays:
             overlays.append({"image": row["image"].get().strip(), "x": row["x"].get().strip(),
                              "y": row["y"].get().strip(), "width": row["width"].get().strip(),
-                             "height": row["height"].get().strip()})
+                             "height": row["height"].get().strip(),
+                             "page": row["page"].get().strip()})
         return {"pdf_dir": self.stamp_pdf_dir.get().strip(),
                 "output_dir": self.stamp_output_dir.get().strip(),
-                "scope": self.stamp_scope.get(), "page": self.stamp_page.get().strip(),
+                "preview_page": self.stamp_preview_page.get().strip(),
                 "overlays": overlays}
 
     def load_stamp_settings(self):
@@ -713,13 +717,18 @@ class App(tk.Tk):
         data = data if isinstance(data, dict) else {}
         self.stamp_pdf_dir.set(str(data.get("pdf_dir") or ""))
         self.stamp_output_dir.set(str(data.get("output_dir") or ""))
-        self.stamp_scope.set("single" if data.get("scope") == "single" else "all")
-        self.stamp_page.set(str(data.get("page") or "1"))
+        self.stamp_preview_page.set(str(data.get("preview_page") or "1"))
+        # 旧配置只有全局「叠图范围」：scope=single 时把旧页码迁移到各图的「仅第」上
+        legacy_single = data.get("scope") == "single"
+        legacy_page = str(data.get("page") or "").strip()
         items = data.get("overlays")
         if not isinstance(items, list) or not items:
             items = [{}, {}]
         for item in items:
-            self.add_stamp_row(item if isinstance(item, dict) else {})
+            item = dict(item) if isinstance(item, dict) else {}
+            if legacy_single and not str(item.get("page") or "").strip():
+                item["page"] = legacy_page
+            self.add_stamp_row(item)
         self.schedule_stamp_preview()
 
     def save_stamp_settings(self):
@@ -778,18 +787,15 @@ class App(tk.Tk):
         from .pdf_stamp import list_pdfs, render_preview
 
         self._stamp_preview_job = None
-        scope = self.stamp_scope.get()
-        page_number = 1
-        if scope == "single":
-            try:
-                page_number = int(self.stamp_page.get().strip())
-            except ValueError:
-                page_number = 0
-            if page_number < 1:
-                self._stamp_preview_photo = None
-                self.stamp_preview_widget.configure(image="", text="页码需填写从 1 开始的整数")
-                self.stamp_preview_label.set("")
-                return
+        try:
+            page_number = int(self.stamp_preview_page.get().strip())
+        except ValueError:
+            page_number = 0
+        if page_number < 1:
+            self._stamp_preview_photo = None
+            self.stamp_preview_widget.configure(image="", text="预览页码需填写从 1 开始的整数")
+            self.stamp_preview_label.set("")
+            return
         pdf_path = None
         label = "A4 空白页预览（选择 PDF 文件或文件夹后显示实际页面）"
         source_text = self.stamp_pdf_dir.get().strip()
@@ -798,8 +804,7 @@ class App(tk.Tk):
             pdfs = list_pdfs(source_path) if source_path.exists() else []
             if pdfs:
                 pdf_path = pdfs[0]
-                label = (f"预览：{pdfs[0].name} · 第 {page_number} 页" if scope == "single"
-                         else f"预览：{pdfs[0].name} · 第 1 页（每页都放）")
+                label = f"预览：{pdfs[0].name} · 第 {page_number} 页"
             elif source_path.is_file():
                 label = "所选文件不是 PDF，按 A4 空白页预览"
             elif source_path.is_dir():
@@ -839,10 +844,9 @@ class App(tk.Tk):
         if not config["overlays"]:
             show_warning("请添加图片", "请至少添加一张要叠加的图片。", parent=self)
             return
-        from .pdf_stamp import list_pdfs, normalize_overlay_configs, normalize_page_scope, stamp_directory
+        from .pdf_stamp import list_pdfs, normalize_overlay_configs, stamp_directory
         try:
             normalize_overlay_configs(config["overlays"])
-            normalize_page_scope(config["scope"], config["page"])
         except ValueError as exc:
             show_warning("叠图参数有误", str(exc), parent=self)
             return
@@ -861,14 +865,15 @@ class App(tk.Tk):
         overlays = config["overlays"]
 
         def work(progress):
-            return stamp_directory(source, output, overlays, page_mode=config["scope"],
-                                   page_number=config["page"], progress=progress,
+            return stamp_directory(source, output, overlays, progress=progress,
                                    cancel_event=self.cancel_event)
 
         def complete(result):
             pages = f"共叠加 {result['stamped_pages']} 页"
             if result["page_mode"] == "single":
                 pages = f"只叠加第 {result['page_number']} 页，共叠加 {result['stamped_pages']} 页"
+            elif result["page_mode"] == "mixed":
+                pages = f"共叠加 {result['stamped_pages']} 页（每张图按各自设置的页数）"
             self.status.set(f"叠图成功 {result['success']}；失败 {result['failed']}；"
                             f"叠加 {result['stamped_pages']} 页。输出：{result['output_dir']}")
             message = (f"叠图成功 {result['success']} 份，失败 {result['failed']} 份；{pages}。\n"

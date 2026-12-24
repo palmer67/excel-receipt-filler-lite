@@ -198,3 +198,103 @@ def test_stamp_single_pdf_file_source(tmp_path):
     assert source.read_bytes() == original
     with pytest.raises(ValueError, match="不能与 PDF 所在目录相同"):
         pdf_stamp.stamp_directory(source, tmp_path, overlay)
+
+
+def make_solid_png(path: Path, color, size=(60, 60)) -> Path:
+    image = Image.new("RGBA", size, (0, 0, 0, 0))
+    image.paste(Image.new("RGBA", size, color + (255,)), (0, 0))
+    image.save(path)
+    return path
+
+
+def test_mixed_page_scopes_per_overlay(tmp_path):
+    """两张图各自设范围：图 1 每页都放（page 留空），图 2 只放第 1 页（page=1）。"""
+    import pymupdf
+
+    red = make_solid_png(tmp_path / "red.png", (220, 30, 30))
+    green = make_solid_png(tmp_path / "green.png", (30, 160, 60))
+    source = tmp_path / "pdfs"
+    source.mkdir()
+    make_pdf(source / "a.pdf", pages=3, fill=(0, 0, 1))
+    make_pdf(source / "b.pdf", pages=1, fill=(0, 0, 1))
+    overlays = [
+        {"image": str(red), "x": 5, "y": 5, "width": 20, "height": 20, "page": ""},
+        {"image": str(green), "x": 35, "y": 5, "width": 20, "height": 20, "page": "1"},
+    ]
+    output = tmp_path / "out"
+    summary = pdf_stamp.stamp_directory(source, output, overlays)
+    assert summary["success"] == 2 and summary["failed"] == 0
+    assert summary["page_mode"] == "mixed" and summary["page_number"] is None
+    assert summary["stamped_pages"] == 4  # a.pdf 3 页 + b.pdf 1 页
+
+    document = pymupdf.open(output / "a.pdf")
+    try:
+        assert [len(page.get_images(full=True)) for page in document] == [2, 1, 1]
+        first = document[0].get_pixmap(alpha=False)
+        second = document[1].get_pixmap(alpha=False)
+        # 图 2 在第 1 页右上（绿），第 2 页同位置只有蓝底
+        point = (int(40 * 72 / 25.4), int(10 * 72 / 25.4))
+        assert first.pixel(*point)[1] > 110 and first.pixel(*point)[0] < 110
+        assert second.pixel(*point)[2] > 200 and second.pixel(*point)[0] < 80
+    finally:
+        document.close()
+    document = pymupdf.open(output / "b.pdf")
+    try:
+        assert len(document[0].get_images(full=True)) == 2
+    finally:
+        document.close()
+
+
+def test_overlay_page_validation_and_preview_filters(tmp_path):
+    import pymupdf
+
+    red = make_solid_png(tmp_path / "red.png", (220, 30, 30))
+    green = make_solid_png(tmp_path / "green.png", (30, 160, 60))
+    good = {"image": str(red), "x": 5, "y": 5, "width": 20, "height": 20}
+    with pytest.raises(ValueError, match="第 1 张图片.*不是有效整数"):
+        pdf_stamp.normalize_overlay_configs([{**good, "page": "x"}])
+    with pytest.raises(ValueError, match="第 1 张图片.*从 1 开始"):
+        pdf_stamp.normalize_overlay_configs([{**good, "page": "0"}])
+    normalized = pdf_stamp.normalize_overlay_configs([
+        {**good, "page": ""}, {**good, "image": str(green), "page": "2"}])
+    assert [(item["scope"], item["page"]) for item in normalized] == [("all", None), ("single", 2)]
+
+    source = make_pdf(tmp_path / "two.pdf", pages=2, fill=(0, 0, 1))
+    overlays = [{**good, "page": ""},
+                {**good, "image": str(green), "x": 40, "y": 10, "page": "2"}]
+    first = pdf_stamp.render_preview(source, overlays, max_width=100, max_height=100, page_number=1)
+    second = pdf_stamp.render_preview(source, overlays, max_width=100, max_height=100, page_number=2)
+    red_point, green_point = (20, 20), (70, 30)
+    assert first.getpixel(red_point)[0] > 180 and first.getpixel(red_point)[2] < 120
+    assert first.getpixel(green_point)[2] > 200 and first.getpixel(green_point)[1] < 80  # 第 1 页没有绿图
+    assert second.getpixel(green_point)[1] > 110 and second.getpixel(green_point)[0] < 110
+
+
+def test_short_pdf_fails_when_any_overlay_page_missing(tmp_path):
+    """混合范围里只要有一张图指定了超出该 PDF 页数的页码，该文件失败并提示页码。"""
+    red = make_solid_png(tmp_path / "red.png", (220, 30, 30))
+    green = make_solid_png(tmp_path / "green.png", (30, 160, 60))
+    source = tmp_path / "pdfs"
+    source.mkdir()
+    make_pdf(source / "a.pdf", pages=3)
+    make_pdf(source / "short.pdf", pages=1)
+    overlays = [
+        {"image": str(red), "x": 5, "y": 5, "width": 20, "height": 20, "page": ""},
+        {"image": str(green), "x": 35, "y": 5, "width": 20, "height": 20, "page": "2"},
+    ]
+    output = tmp_path / "out"
+    summary = pdf_stamp.stamp_directory(source, output, overlays)
+    assert summary["success"] == 1 and summary["failed"] == 1
+    failed = next(item for item in summary["results"] if item["file"] == "short.pdf")
+    assert failed["status"] == "失败" and "不存在第 2 页" in failed["error"]
+    assert not (output / "short.pdf").exists()
+    ok = next(item for item in summary["results"] if item["file"] == "a.pdf")
+    assert ok["status"] == "成功" and ok["stamped_pages"] == 3
+
+
+def test_render_preview_respects_overlay_page_field(tmp_path):
+    png = make_solid_png(tmp_path / "red.png", (220, 30, 30))
+    source = make_pdf(tmp_path / "one.pdf", pages=1, fill=(0, 1, 0))
+    overlays = [{"image": str(png), "x": 5, "y": 5, "width": 20, "height": 20, "page": "2"}]
+    preview = pdf_stamp.render_preview(source, overlays, max_width=100, max_height=100, page_number=1)
+    assert preview.getpixel((20, 20))[1] > 150 and preview.getpixel((20, 20))[0] < 120  # 仍是绿色底

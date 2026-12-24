@@ -1,8 +1,8 @@
 """批量给 PDF 每页叠加固定图片（透明 PNG 等）。
 
 用于报告类 PDF 的批量叠图：给定一个 PDF 文件夹、输出目录和一组图片配置
-（图片路径、左上角坐标 X/Y、固定宽高，单位均为毫米），对每份 PDF 的每一页
-在相同位置叠加同一组图片，另存到输出目录，不修改源文件。
+（图片路径、左上角坐标 X/Y、固定宽高，单位均为毫米；每张图可选放置范围：
+留空=每页都放，填页码=只放该页），另存到输出目录，不修改源文件。
 """
 from __future__ import annotations
 
@@ -27,8 +27,23 @@ def overlay_rect_pt(overlay: dict) -> tuple[float, float, float, float]:
     return x, y, x + width, y + height
 
 
-def normalize_overlay_configs(items) -> list[dict]:
-    """校验并规范化图片叠加配置；坐标/尺寸单位 mm。"""
+def _overlay_scope(item: dict, index: int, default_scope=("all", None)) -> tuple[str, int | None]:
+    """单张图的范围：有 page（空=每页，数字=只放该页）按单图设置；都没有时沿用全局默认。"""
+    if "scope" in item:
+        raw_mode = item.get("scope")
+    elif "page" in item:
+        raw_page = item.get("page")
+        raw_mode = "single" if str(raw_page if raw_page is not None else "").strip() else "all"
+    else:
+        return default_scope
+    try:
+        return normalize_page_scope(raw_mode, item.get("page"))
+    except ValueError as exc:
+        raise ValueError(f"第 {index} 张图片：{exc}") from exc
+
+
+def normalize_overlay_configs(items, page_scope=("all", None)) -> list[dict]:
+    """校验并规范化图片叠加配置；坐标/尺寸单位 mm，每项带 scope（all/single）与 page。"""
     from PIL import Image
 
     normalized = []
@@ -54,12 +69,14 @@ def normalize_overlay_configs(items) -> list[dict]:
             raise ValueError(f"第 {index} 张图片的 X / Y 坐标不能为负数")
         if numbers["width"] <= 0 or numbers["height"] <= 0:
             raise ValueError(f"第 {index} 张图片的宽和高必须大于 0")
+        scope_mode, scope_page = _overlay_scope(item, index, page_scope)
         try:
             with Image.open(image_path) as picture:
                 picture.verify()
         except Exception as exc:
             raise ValueError(f"第 {index} 张图片无法读取：{image_path.name}（{exc}）") from exc
-        normalized.append({"image": str(image_path), **numbers})
+        normalized.append({"image": str(image_path), **numbers,
+                           "scope": scope_mode, "page": scope_page})
     if not normalized:
         raise ValueError("请至少添加一张要叠加的图片")
     return normalized
@@ -94,8 +111,9 @@ def list_pdfs(source) -> list[Path]:
                   key=lambda item: item.name.lower())
 
 
-def _stamp_pdf_normalized(source: Path, destination: Path, overlays: list[dict],
-                          page_scope: tuple[str, int | None] = ("all", None)) -> tuple[int, int]:
+def _stamp_pdf_normalized(source: Path, destination: Path,
+                          overlays: list[dict]) -> tuple[int, int]:
+    """按每张图各自的 scope/page 叠图；返回（PDF 总页数，有叠图的页数）。"""
     import pymupdf
 
     document = pymupdf.open(source)
@@ -105,17 +123,21 @@ def _stamp_pdf_normalized(source: Path, destination: Path, overlays: list[dict],
         page_count = document.page_count
         if page_count < 1:
             raise ValueError("PDF 没有页面")
-        mode, page_number = page_scope
-        if mode == "single":
-            if not (1 <= page_number <= page_count):
-                raise ValueError(f"PDF 共 {page_count} 页，不存在第 {page_number} 页")
-            targets = [document[page_number - 1]]
-        else:
-            targets = list(document)
-        for page in targets:
+        # 任意一张图指定了超出本 PDF 页数的页码，整份失败（与旧版全局「只放第 N 页」语义一致）
+        for overlay in overlays:
+            if overlay["scope"] == "single" and not (1 <= overlay["page"] <= page_count):
+                raise ValueError(f"PDF 共 {page_count} 页，不存在第 {overlay['page']} 页")
+        stamped = 0
+        for number, page in enumerate(document, 1):
+            placed = False
             for overlay in overlays:
+                if not overlay_applies_to_page(overlay, number):
+                    continue
                 rect = pymupdf.Rect(*overlay_rect_pt(overlay))
                 page.insert_image(rect, filename=overlay["image"], overlay=True, keep_proportion=False)
+                placed = True
+            if placed:
+                stamped += 1
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(destination.name + ".__stamp_tmp__.pdf")
         try:
@@ -127,23 +149,53 @@ def _stamp_pdf_normalized(source: Path, destination: Path, overlays: list[dict],
     finally:
         document.close()
     os.replace(temporary, destination)
-    return page_count, len(targets)
+    return page_count, stamped
+
+
+def overlay_applies_to_page(overlay: dict, page_number: int) -> bool:
+    """某张图在这一页是否要叠：scope=all 或 page 为空 → 每页都放；否则仅指定页。"""
+    mode = str(overlay.get("scope") or "").strip().lower()
+    raw_page = overlay.get("page")
+    if mode == "all":
+        return True
+    if mode != "single":
+        raw_page = "" if raw_page is None else str(raw_page).strip()
+        if not raw_page:
+            return True
+    try:
+        return int(raw_page) == int(page_number)
+    except (TypeError, ValueError):
+        return False
 
 
 def stamp_pdf(source, destination, overlays, page_mode="all", page_number=None) -> int:
-    """把 overlays 叠加到单个 PDF 的每一页（或指定页），返回 PDF 总页数。"""
+    """把 overlays 按各自的放置页叠加到单个 PDF，返回 PDF 总页数。
+
+    page_mode / page_number 是旧版全局范围：仅当配置项本身没写 scope/page 时作为默认值。
+    """
     source_path, destination_path = Path(source), Path(destination)
     if source_path.resolve() == destination_path.resolve():
         raise ValueError("输出文件不能覆盖源 PDF")
     scope = normalize_page_scope(page_mode, page_number)
-    configs = normalize_overlay_configs(overlays)
-    page_count, _stamped = _stamp_pdf_normalized(source_path, destination_path, configs, scope)
+    configs = normalize_overlay_configs(overlays, scope)
+    page_count, _stamped = _stamp_pdf_normalized(source_path, destination_path, configs)
     return page_count
+
+
+def _summary_page_scope(configs: list[dict]) -> tuple[str, int | None]:
+    """汇总页范围提示：全部每页=all，全部同指定页=single，混合=mixed。"""
+    if all(item["scope"] == "all" for item in configs):
+        return "all", None
+    scopes = {(item["scope"], item["page"]) for item in configs}
+    if len(scopes) == 1:
+        mode, page = next(iter(scopes))
+        return mode, page
+    return "mixed", None
 
 
 def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=None,
                     progress=None, cancel_event=None) -> dict:
-    """批量为 pdf_dir 顶层每份 PDF 叠图（每页或指定页），输出到 output_dir。"""
+    """批量为 pdf_dir 顶层每份 PDF 叠图（每张图按各自放置页），输出到 output_dir。"""
     source = Path(pdf_dir).resolve()
     destination = Path(output_dir).resolve()
     if source.is_file():
@@ -162,8 +214,8 @@ def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=
         if source.is_file():
             raise ValueError("输出目录不能与 PDF 所在目录相同，请选择新目录")
         raise ValueError("输出目录不能与 PDF 源目录相同，请选择新目录")
-    configs = normalize_overlay_configs(overlays)
     scope = normalize_page_scope(page_mode, page_number)
+    configs = normalize_overlay_configs(overlays, scope)
     destination.mkdir(parents=True, exist_ok=True)
     results = []
     for index, pdf in enumerate(pdfs, 1):
@@ -173,21 +225,22 @@ def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=
             progress(f"正在叠图 {index}/{len(pdfs)}：{pdf.name}")
         target = destination / pdf.name
         try:
-            pages, stamped = _stamp_pdf_normalized(pdf, target, configs, scope)
+            pages, stamped = _stamp_pdf_normalized(pdf, target, configs)
             results.append({"file": pdf.name, "status": "成功", "pages": pages,
                             "stamped_pages": stamped, "output": str(target), "error": ""})
         except Exception as exc:
             results.append({"file": pdf.name, "status": "失败", "pages": 0, "stamped_pages": 0,
                             "output": "", "error": str(exc)})
     successes = [item for item in results if item["status"] == "成功"]
+    summary_mode, summary_page = _summary_page_scope(configs)
     return {
         "total": len(pdfs),
         "success": len(successes),
         "failed": len(results) - len(successes),
         "pages": sum(item["pages"] for item in successes),
         "stamped_pages": sum(item["stamped_pages"] for item in successes),
-        "page_mode": scope[0],
-        "page_number": scope[1],
+        "page_mode": summary_mode,
+        "page_number": summary_page,
         "cancelled": len(pdfs) - len(results),
         "results": results,
         "output_dir": str(destination),
@@ -195,7 +248,7 @@ def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=
 
 
 def render_preview(pdf_path, overlays, max_width=300, max_height=430, page_number=1):
-    """渲染指定页并叠加图片，供界面预览（返回 PIL.Image，单位换算与导出相同）。"""
+    """渲染指定页并叠加在该页生效的图片，供界面预览（单位换算与导出相同）。"""
     from PIL import Image, ImageDraw
     import pymupdf
 
@@ -225,6 +278,8 @@ def render_preview(pdf_path, overlays, max_width=300, max_height=430, page_numbe
         draw.rectangle((0, 0, size[0] - 1, size[1] - 1), outline="#DCDED5")
     scale = base.width / page_width_pt
     for overlay in overlays or []:
+        if not overlay_applies_to_page(overlay, page_number):
+            continue
         try:
             image_path = Path(str(overlay.get("image") or ""))
             if not image_path.is_file():
