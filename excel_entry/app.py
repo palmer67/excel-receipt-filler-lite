@@ -953,8 +953,9 @@ class App(tk.Tk):
         folder.mkdir(parents=True, exist_ok=True)
         target_json = folder / "template.json"
         shutil.copy2(path, target_json)
-        if config.get("kind") != "detail":
-            shutil.copy2(book_path, folder / book_path.name)
+        if config.get("workbook"):
+            target_book = folder / book_path.name
+            shutil.copy2(book_path, target_book)
             data = json.loads(target_json.read_text(encoding="utf-8"))
             data["workbook"] = book_path.name
             target_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1892,20 +1893,38 @@ class App(tk.Tk):
             result_by_id = {}
             cancelled = 0
             detail_jobs = [(i, r, t) for i, r, t in jobs if t and t[0].get("kind") == "detail"]
+            detail_exports = []
             if detail_jobs:
-                # 明细表整批排成一份多页 PDF（附数据核对 XLSX），不逐条导出。
+                # 明细表整批填一份 xlsx 工作簿，再经 pdf_export 整簿转 PDF。
                 progress("导出明细表")
+                detail_config = detail_jobs[0][2][0]
+                detail_template_path = detail_jobs[0][2][1]
+                detail_records = [r for _, r, _ in detail_jobs]
                 try:
-                    from .detail_export import export_detail
-                    xlsx_path, pdf_path = export_detail(
-                        [r for _, r, _ in detail_jobs], detail_jobs[0][2][0],
-                        Path(directory), common)
-                    for _, record, _ in detail_jobs:
+                    from .detail_workbook import export_detail_workbook
+                    xlsx_path, pdf_path, summary = export_detail_workbook(
+                        detail_records, detail_config, detail_template_path, Path(directory), common)
+                    detail_exports.append({
+                        "template": detail_config.get("name", ""),
+                        "template_path": str(detail_template_path),
+                        "xlsx": str(xlsx_path), "pdf": str(pdf_path),
+                        "status": "成功", "pdf_status": "成功",
+                        "records": len(detail_records), "rows": summary["rows"],
+                        "amount": summary["amount"], "totals": summary["totals"],
+                    })
+                    for record in detail_records:
                         result = (record.id, str(xlsx_path), "", str(pdf_path))
                         results.append(result)
                         result_by_id[record.id] = result
                 except Exception as exc:
-                    for _, record, _ in detail_jobs:
+                    detail_exports.append({
+                        "template": detail_config.get("name", ""),
+                        "template_path": str(detail_template_path),
+                        "xlsx": "", "pdf": "", "status": "失败", "reason": str(exc),
+                        "pdf_status": "失败", "records": len(detail_records), "rows": 0,
+                        "amount": "", "totals": {},
+                    })
+                    for record in detail_records:
                         result = (record.id, "", str(exc), "")
                         results.append(result)
                         result_by_id[record.id] = result
@@ -1927,9 +1946,12 @@ class App(tk.Tk):
                     result = (record.id, "", str(exc), "")
                 results.append(result)
                 result_by_id[record.id] = result
+            detail_ids = {record.id for _, record, _ in detail_jobs}
             manifest_items = []
             for item in manifest_snapshots:
                 record = item["record"]
+                if record.id in detail_ids:
+                    continue
                 if record.id in result_by_id:
                     _, output, error = result_by_id[record.id][:3]
                     state = "成功" if output else "失败"
@@ -1947,7 +1969,8 @@ class App(tk.Tk):
                                        "pdf_status": "成功" if (result_by_id.get(record.id, ("", "", "", ""))[3] or record.pdf_output) else "失败" if record.pdf_error else "未导出",
                                        "pdf_output": result_by_id.get(record.id, ("", "", "", ""))[3] or record.pdf_output})
             try:
-                manifest = str(build_batch_manifest(manifest_items, Path(directory)))
+                manifest = str(build_batch_manifest(manifest_items, Path(directory),
+                                                   detail_exports=detail_exports))
             except Exception as exc:
                 manifest = f"清单生成失败：{exc}"
             return results, manifest, cancelled

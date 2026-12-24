@@ -310,7 +310,25 @@ def load_template(path: Path):
                 raise ValueError(f"明细表模板缺少 layout.{key}")
         if len(layout["column_bounds"]) != len(layout["columns"]) + 1:
             raise ValueError("明细表模板 column_bounds 应比 columns 多一个")
-        return config, path.resolve()
+        if config.get("detail") and not config.get("workbook"):
+            raise ValueError("明细表模板缺少 workbook")
+        if not config.get("workbook"):
+            return config, path.resolve()
+        book_path = (path.parent / config["workbook"]).resolve()
+        if not book_path.is_file():
+            raise ValueError("模板 Excel 不存在")
+        if config.get("detail"):
+            with book_path.open("rb") as stream:
+                book = load_workbook(stream)
+                try:
+                    sheets = config.get("sheets") or {}
+                    for key in ("first", "next"):
+                        name = sheets.get(key)
+                        if name and name not in book.sheetnames:
+                            raise ValueError(f"模板缺少工作表：{name}")
+                finally:
+                    book.close()
+        return config, book_path
     book_path = (path.parent / config["workbook"]).resolve()
     if not book_path.is_file():
         raise ValueError("模板 Excel 不存在")
