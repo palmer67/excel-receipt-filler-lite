@@ -1127,7 +1127,10 @@ def test_detail_mapping_config_only_changes_mappings_and_required():
     from excel_entry.app import detail_mapping_config
 
     config = {
-        "name": "医保缴费明细", "kind": "detail", "layout": {"page_width": 750, "columns": []},
+        "name": "医保缴费明细", "kind": "detail",
+        "fields": {"单位编号": "A3", "单位名称": "E3", "打印日期": "K21"},
+        "detail": {"rows_per_page": 12, "start_row": 6, "total_marker_field": "序号",
+                   "columns": {"A": "序号", "B": "人员姓名", "C": "证件号码", "J": "个人实缴金额"}},
         "mappings": {"人员姓名": "人员姓名", "证件号码": "证件号码", "个人实缴金额": "列13"},
         "required": ["人员姓名", "证件号码", "个人实缴金额"], "mappings_confirmed": True,
     }
@@ -1136,7 +1139,7 @@ def test_detail_mapping_config_only_changes_mappings_and_required():
         {"证件号码", "人员姓名", "个人实缴金额"})
     assert updated["mappings"] == {"人员姓名": "列3", "证件号码": "列5", "个人实缴金额": "列12"}
     assert updated["required"] == ["个人实缴金额", "人员姓名", "证件号码"]
-    assert updated["layout"] == config["layout"]
+    assert updated["detail"] == config["detail"] and updated["fields"] == config["fields"]
     assert config["mappings"]["人员姓名"] == "人员姓名"  # 原配置不被就地修改
 
 
@@ -1186,3 +1189,59 @@ def test_pdf_export_falls_back_to_excel_when_wps_missing(tmp_path, monkeypatch):
     output = convert_excel_to_pdf(source, tmp_path / "out.pdf")
     assert output.read_bytes().startswith(b"%PDF")
     assert calls == ["ket.Application", "Excel.Application"]
+
+
+def test_pdf_export_excel_com_fallback_page_count(tmp_path, monkeypatch):
+    import sys
+    import types
+    import pytest
+    from excel_entry.pdf_export import convert_excel_to_pdf
+
+    pymupdf = pytest.importorskip("pymupdf")
+    source = tmp_path / "detail.xlsx"
+    source.write_bytes(b"synthetic xlsx")
+    calls = []
+
+    class FakeDocument:
+        def ExportAsFixedFormat(self, kind, path):
+            doc = pymupdf.open()
+            for _ in range(3):  # 三项明细工作簿每表一页
+                doc.new_page(width=841.85, height=595.25)
+            doc.save(path)
+            doc.close()
+
+        def Close(self, SaveChanges=False):
+            pass
+
+    class FakeApplication:
+        Visible = True
+        DisplayAlerts = True
+        AskToUpdateLinks = True
+        Workbooks = types.SimpleNamespace(Open=lambda path, **kw: FakeDocument())
+
+        def Quit(self):
+            pass
+
+    client_module = types.ModuleType("win32com.client")
+
+    def dispatch(prog_id):
+        calls.append(prog_id)
+        if prog_id == "ket.Application":
+            raise OSError("WPS 未安装")
+        return FakeApplication()
+
+    client_module.DispatchEx = dispatch
+    win32_module = types.ModuleType("win32com")
+    win32_module.client = client_module
+    pythoncom_module = types.ModuleType("pythoncom")
+    pythoncom_module.CoInitialize = lambda: None
+    pythoncom_module.CoUninitialize = lambda: None
+    monkeypatch.setitem(sys.modules, "win32com", win32_module)
+    monkeypatch.setitem(sys.modules, "win32com.client", client_module)
+    monkeypatch.setitem(sys.modules, "pythoncom", pythoncom_module)
+
+    output = convert_excel_to_pdf(source, tmp_path / "out.pdf")
+    assert calls == ["ket.Application", "Excel.Application"]
+    doc = pymupdf.open(output)
+    assert len(doc) == 3
+    doc.close()

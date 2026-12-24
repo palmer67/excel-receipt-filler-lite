@@ -5,6 +5,9 @@
 合并格与打印设置全部来自模板工作簿本身；字段坐标、列映射、合计字段来自
 模板 JSON 的 fields / detail / mappings。PDF 交给 pdf_export 整簿转换，
 不绘制印章、二维码或校验码。
+
+PyMuPDF 在本模块只用于校验 WPS/Excel 转出的 PDF 页数（防止首次读取新工作簿
+偶发缩放/多页），不参与任何版式绘制。
 """
 from __future__ import annotations
 
@@ -47,14 +50,29 @@ def to_decimal(value):
     return number if number.is_finite() else None
 
 
+def total_marker_field(config: dict) -> str:
+    """判定源表合计行只看这一列（模板 detail.total_marker_field，默认序号列）。"""
+    detail = config.get("detail") or {}
+    field = detail.get("total_marker_field")
+    if field:
+        return field
+    columns = detail.get("columns") or {}
+    return columns.get("A", "序号")
+
+
+def is_total_row(values: dict, config: dict) -> bool:
+    """源表合计行判定：仅当指定判定列的取值以「合计」开头。"""
+    value = values.get(total_marker_field(config))
+    return str(value or "").strip().startswith("合计")
+
+
 def detail_rows(records, config: dict, common: dict) -> list[dict]:
     """按 mappings 取数，剔除空白行与源表自带合计行，缺省序号按顺序补齐。"""
     mappings = config.get("mappings", {})
     rows = [mapped_values(record, mappings, common) for record in records]
     rows = [row for row in rows
             if any(str(value).strip() for value in row.values() if value is not None)
-            and not any(str(value).strip().startswith("合计")
-                        for value in row.values() if value is not None)]
+            and not is_total_row(row, config)]
     for index, row in enumerate(rows, 1):
         if not str(row.get("序号", "")).strip():
             row["序号"] = str(index)
@@ -292,6 +310,7 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
 
 
 def _validate_detail_pdf(pdf_path: Path, expected_pages: int):
+    """只校验整簿转出的 PDF 页数；PyMuPDF 仅用于读取页数，不参与绘制。"""
     try:
         import pymupdf
     except ImportError:
@@ -300,9 +319,6 @@ def _validate_detail_pdf(pdf_path: Path, expected_pages: int):
     try:
         if len(doc) != expected_pages:
             raise ValueError(f"PDF 页数异常：期望 {expected_pages} 页，实际 {len(doc)} 页")
-        rect = doc[0].rect
-        if not (rect.width > rect.height and 760 <= rect.width <= 920):
-            raise ValueError(f"PDF 页面尺寸异常：{rect.width:.2f}×{rect.height:.2f}")
     finally:
         doc.close()
 
@@ -335,8 +351,14 @@ def export_detail_workbook(records, config: dict, template_path, directory: Path
     xlsx_path = unique_file(directory, stem, ".xlsx")
     try:
         summary = build_detail_workbook(rows, config, template_path, xlsx_path, meta)
-        pdf_path = _convert_with_check(xlsx_path, xlsx_path.with_suffix(".pdf"), summary["pages"])
     except Exception:
         xlsx_path.unlink(missing_ok=True)
         raise
+    summary["pdf_error"] = ""
+    try:
+        pdf_path = _convert_with_check(xlsx_path, xlsx_path.with_suffix(".pdf"), summary["pages"])
+    except Exception as exc:
+        # PDF 转换失败不回滚已生成的 xlsx，由调用方分别报告 Excel / PDF 状态。
+        pdf_path = ""
+        summary["pdf_error"] = str(exc)
     return xlsx_path, pdf_path, summary

@@ -116,7 +116,10 @@ def build_batch_manifest(items, directory: Path, batch_id: str | None = None, de
             (f"{label}-PDF文件", entry.get("pdf", "")),
             (f"{label}-明细行数", entry.get("rows", 0)),
             (f"{label}-合计金额", entry.get("amount", "")),
+            (f"{label}-PDF状态", entry.get("pdf_status", "未导出")),
         ])
+        if entry.get("pdf_error"):
+            summary_rows.append((f"{label}-PDF失败原因", entry.get("pdf_error", "")))
         for field, value in (entry.get("totals") or {}).items():
             summary_rows.append((f"{label}-合计-{field}", value))
     for row in summary_rows:

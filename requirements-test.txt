@@ -10,4 +10,6 @@ pypdfium2==5.15.2
 pillow==11.3.0
 numpy==2.5.5
 pywin32==312
+# 明细 PDF 页数校验与 Excel COM 回退页数测试
+PyMuPDF==1.26.3
 pytest==8.4.2

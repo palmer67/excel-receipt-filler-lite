@@ -78,8 +78,22 @@ def detail_total_record(record, config, common):
         _, values, _ = validate_record(record, config, common)
     except Exception:
         return False
-    return any(str(value).strip().startswith("合计")
-               for value in values.values() if value is not None)
+    from .detail_workbook import is_total_row
+    return is_total_row(values, config)
+
+
+def group_detail_jobs(detail_jobs):
+    """同一批出现多个明细模板时按模板分组导出，不静默只用第一个模板。"""
+    groups = []
+    positions = {}
+    for _, record, template in detail_jobs:
+        config, path = template[0], template[1]
+        key = (str(path), config.get("name", ""))
+        if key not in positions:
+            positions[key] = len(groups)
+            groups.append((template, []))
+        groups[positions[key]][1].append(record)
+    return groups
 
 
 def record_status(record, issues, mappings_ready, auto_skipped=False):
@@ -159,7 +173,7 @@ def missing_template_mappings(config, required, mappings):
 
 
 def detail_mapping_config(config, mappings, required):
-    """明细模板保存字段对应：只改 mappings / required，版式 layout 原样保留。"""
+    """明细模板保存字段对应：只改 mappings / required，detail/fields 等版式配置原样保留。"""
     updated = deepcopy(config)
     updated["mappings"] = {key: value for key, value in mappings.items() if value}
     updated["required"] = sorted(required)
@@ -1209,9 +1223,9 @@ class App(tk.Tk):
             tree.column(key, width=width)
         tree.pack(fill="both", expand=True, padx=10, pady=(10, 0))
         if is_detail:
-            # 明细表的版式列由模板 layout.columns 决定，这里只调整每列取哪个源列。
-            fields = {column["field"]: f"第{position}列"
-                      for position, column in enumerate(config.get("layout", {}).get("columns", []), 1)}
+            # 明细表的版式列由模板 detail.columns 决定，这里只调整每列取哪个源列。
+            fields = {field: f"{col}列"
+                      for col, field in (config.get("detail", {}).get("columns", {})).items()}
         else:
             fields = dict(config["fields"])
         mappings = dict(config.get("mappings", {}))
@@ -1895,39 +1909,41 @@ class App(tk.Tk):
             detail_jobs = [(i, r, t) for i, r, t in jobs if t and t[0].get("kind") == "detail"]
             detail_exports = []
             if detail_jobs:
-                # 明细表整批填一份 xlsx 工作簿，再经 pdf_export 整簿转 PDF。
+                # 明细表按模板分组：每组整批填一份 xlsx 工作簿，再经 pdf_export 整簿转 PDF。
                 progress("导出明细表")
-                detail_config = detail_jobs[0][2][0]
-                detail_template_path = detail_jobs[0][2][1]
-                detail_records = [r for _, r, _ in detail_jobs]
-                try:
-                    from .detail_workbook import export_detail_workbook
-                    xlsx_path, pdf_path, summary = export_detail_workbook(
-                        detail_records, detail_config, detail_template_path, Path(directory), common)
-                    detail_exports.append({
-                        "template": detail_config.get("name", ""),
-                        "template_path": str(detail_template_path),
-                        "xlsx": str(xlsx_path), "pdf": str(pdf_path),
-                        "status": "成功", "pdf_status": "成功",
-                        "records": len(detail_records), "rows": summary["rows"],
-                        "amount": summary["amount"], "totals": summary["totals"],
-                    })
-                    for record in detail_records:
-                        result = (record.id, str(xlsx_path), "", str(pdf_path))
-                        results.append(result)
-                        result_by_id[record.id] = result
-                except Exception as exc:
-                    detail_exports.append({
-                        "template": detail_config.get("name", ""),
-                        "template_path": str(detail_template_path),
-                        "xlsx": "", "pdf": "", "status": "失败", "reason": str(exc),
-                        "pdf_status": "失败", "records": len(detail_records), "rows": 0,
-                        "amount": "", "totals": {},
-                    })
-                    for record in detail_records:
-                        result = (record.id, "", str(exc), "")
-                        results.append(result)
-                        result_by_id[record.id] = result
+                from .detail_workbook import export_detail_workbook
+                for detail_template, detail_records in group_detail_jobs(detail_jobs):
+                    detail_config, detail_template_path = detail_template[0], detail_template[1]
+                    try:
+                        xlsx_path, pdf_path, summary = export_detail_workbook(
+                            detail_records, detail_config, detail_template_path, Path(directory), common)
+                        pdf_error = str(summary.get("pdf_error", ""))
+                        detail_exports.append({
+                            "template": detail_config.get("name", ""),
+                            "template_path": str(detail_template_path),
+                            "xlsx": str(xlsx_path), "pdf": str(pdf_path),
+                            "status": "成功", "pdf_status": "成功" if pdf_path else "失败",
+                            "pdf_error": pdf_error,
+                            "records": len(detail_records), "rows": summary["rows"],
+                            "amount": summary["amount"], "totals": summary["totals"],
+                        })
+                        for record in detail_records:
+                            result = (record.id, str(xlsx_path), "", str(pdf_path), pdf_error)
+                            results.append(result)
+                            result_by_id[record.id] = result
+                    except Exception as exc:
+                        detail_exports.append({
+                            "template": detail_config.get("name", ""),
+                            "template_path": str(detail_template_path),
+                            "xlsx": "", "pdf": "", "status": "失败", "reason": str(exc),
+                            "pdf_status": "未导出", "pdf_error": "",
+                            "records": len(detail_records), "rows": 0,
+                            "amount": "", "totals": {},
+                        })
+                        for record in detail_records:
+                            result = (record.id, "", str(exc), "", "")
+                            results.append(result)
+                            result_by_id[record.id] = result
             for index, record, template in jobs:
                 if template and template[0].get("kind") == "detail":
                     continue
@@ -1973,24 +1989,37 @@ class App(tk.Tk):
                                                    detail_exports=detail_exports))
             except Exception as exc:
                 manifest = f"清单生成失败：{exc}"
-            return results, manifest, cancelled
+            return results, manifest, cancelled, detail_exports
         def complete(result):
-            results, manifest, cancelled = result
+            results, manifest, cancelled, detail_exports = result
             by_id = {record.id: record for record in self.records}
             for id_, output, error, *pdf in results:
                 by_id[id_].output, by_id[id_].error = output, error
                 if pdf and pdf[0]:
                     by_id[id_].pdf_output, by_id[id_].pdf_error = pdf[0], ""
+                elif len(pdf) > 1 and pdf[1]:
+                    by_id[id_].pdf_output, by_id[id_].pdf_error = "", pdf[1]
             successful = sum(bool(result[1]) for result in results)
             failed = len(results) - successful
             self.refresh_records()
             manifest_text = f"；批次清单：{manifest}" if not manifest.startswith("清单生成失败：") else f"；{manifest}"
             tail = f"；已取消 {cancelled} 条未处理" if cancelled else ""
-            self.status.set(f"导出成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}。输出：{directory}{manifest_text}")
+            detail_pdf_failed = [entry for entry in detail_exports if entry.get("pdf_status") == "失败"]
+            pdf_text = ""
+            if detail_exports:
+                pdf_text = f"；PDF 成功 {len(detail_exports) - len(detail_pdf_failed)}；PDF 失败 {len(detail_pdf_failed)}"
+                if detail_pdf_failed:
+                    pdf_text += "（" + "；".join(
+                        f"{entry.get('template', '明细表')}：{entry.get('pdf_error', '')}"
+                        for entry in detail_pdf_failed) + "）"
+            self.status.set(f"导出成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}{pdf_text}。输出：{directory}{manifest_text}")
             details = {}
             for _, _, error, *_ in results:
                 if error:
                     details[error] = details.get(error, 0) + 1
+            for entry in detail_pdf_failed:
+                reason = f"PDF 转换：{entry.get('pdf_error', '')}"
+                details[reason] = details.get(reason, 0) + 1
             details.update({reason: details.get(reason, 0) + sum(item_reason == reason for _, item_reason in blocked)
                             for reason in dict.fromkeys(reason for _, reason in blocked)})
             causes = "\n".join(f"{reason}（{count} 条）" for reason, count in list(details.items())[:5])
