@@ -383,7 +383,9 @@ class App(tk.Tk):
         self.template_paths: list[Path] = []
         self.templates = []
         self.template_index = -1
-        self.common = {name: "" for name in ("本方户名", "本方账号", "本方开户行", "本方开户行号", "单位编号", "单位名称", "打印日期")}
+        self.common = {name: "" for name in ("本方户名", "本方账号", "本方开户行", "本方开户行号",
+                                       "单位编号", "单位名称", "打印日期",
+                                       "社保编码", "经办日期", "文件检验码", "缴费期间", "险种类型")}
         self.recognizer = Recognizer()
         self.ocr = ocr_available()
         self.events = queue.Queue()
@@ -1684,6 +1686,19 @@ class App(tk.Tk):
             self.track_dialog(key, WorkbookEditor(self, path, self.template_paths[index], page,
                                                   self.reload_templates))
 
+    def common_editor_keys(self):
+        """本方信息对话框显示：固定 7 项 + 当前模板 fields / first_fields / tail_fields 涉及的公共字段。"""
+        keys = ["本方户名", "本方账号", "本方开户行", "本方开户行号",
+                "单位编号", "单位名称", "打印日期"]
+        index = self.current_template()
+        if index is not None:
+            config = self.templates[index][0]
+            for part in ("fields", "first_fields", "tail_fields"):
+                for field in (config.get(part) or {}):
+                    if field in self.common and field not in keys:
+                        keys.append(field)
+        return keys
+
     def edit_common(self):
         if not self.editable():
             return
@@ -1695,12 +1710,14 @@ class App(tk.Tk):
         dialog.title("本批公共信息")
         dialog.configure(bg=DIALOG_BG)
         variables = {}
-        for i, (key, value) in enumerate(self.common.items()):
+        for i, key in enumerate(self.common_editor_keys()):
             tk.Label(dialog, text=key, bg=DIALOG_BG, fg=TEXT, font=BODY_FONT).grid(row=i, column=0, padx=(16, 8), pady=8)
-            variables[key] = tk.StringVar(value=value)
+            variables[key] = tk.StringVar(value=self.common.get(key, ""))
             Entry(dialog, textvariable=variables[key], width=55, bg=DIALOG_BG).grid(row=i, column=1, padx=(0, 16))
         def save():
-            self.common = {key: var.get() for key, var in variables.items()}
+            updated = dict(self.common)
+            updated.update({key: var.get() for key, var in variables.items()})
+            self.common = updated
             for record in self.records:
                 record.output = record.error = record.pdf_output = record.pdf_error = ""
             self.refresh_records()

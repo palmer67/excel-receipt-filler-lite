@@ -96,7 +96,11 @@ def compute_totals(rows: list[dict], config: dict) -> dict[str, Decimal | None]:
 
 
 def _summary_amount(totals: dict[str, Decimal | None], config: dict) -> Decimal:
-    fields = list((config.get("detail", {}).get("total_fields") or {}).values())
+    detail = config.get("detail") or {}
+    preferred_summary = detail.get("summary_field")
+    if preferred_summary and preferred_summary in totals:
+        return totals[preferred_summary] or Decimal("0.00")
+    fields = list((detail.get("total_fields") or {}).values())
     for preferred in ("缴费总金额", "合计金额"):
         if preferred in totals:
             return totals[preferred] or Decimal("0.00")
@@ -191,11 +195,19 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
     page_no_cell = detail.get("page_no_cell")
     page_total_cell = detail.get("page_total_cell")
     fields = config.get("fields") or {}
+    first_fields = config.get("first_fields") or {}
+    tail_fields = config.get("tail_fields") or {}
     prefixes = config.get("prefixes") or {}
+    suffixes = config.get("suffixes") or {}
+    trailing_rows = int(detail.get("trailing_rows", 0) or 0)
     autofit = config.get("autofit") or {}
     sheets = config.get("sheets") or {}
     merged_meta = {**config.get("meta", {}), **(meta or {})}
-    meta_values = {key: merged_meta.get(key, "") for key in fields}
+    for alias, source in (config.get("meta_aliases") or {}).items():
+        if not str(merged_meta.get(alias, "") or "").strip():
+            merged_meta[alias] = merged_meta.get(source, "")
+    meta_values = {key: merged_meta.get(key, "") for key in
+                   (*fields.keys(), *first_fields.keys(), *tail_fields.keys())}
 
     workbook_path = resolve_workbook_path(config, template_path)
     if not workbook_path.is_file():
@@ -228,27 +240,38 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
 
         def fill_sheet(ws, page_index, chunk, is_last):
             unused = per_page - len(chunk) if is_last else 0
+            removed = 1 + trailing_rows
             if is_last:
                 cut_row = start_row + len(chunk)
                 if unused:
                     _delete_rows(ws, cut_row, unused)
                 shift = unused
             else:
-                _delete_rows(ws, total_row, 1)
-                cut_row = total_row + 1
-                shift = 1
+                _delete_rows(ws, total_row, removed)
+                cut_row = total_row + removed
+                shift = removed
 
             def translate(row: int) -> int:
                 if is_last:
                     return row - shift if unused and row >= cut_row else row
-                return row - 1 if row >= cut_row else row
+                return row - shift if row >= cut_row else row
 
-            for field, region in fields.items():
+            def place_field(field, region):
                 col1, row1, _, _ = range_boundaries(region)
                 value = meta_values.get(field, "")
                 text = "" if value is None else str(value)
                 cell = ws.cell(translate(row1), col1)
-                cell.value = (prefixes.get(field, "") + text) if (prefixes.get(field) or text) else None
+                prefix, suffix = prefixes.get(field, ""), suffixes.get(field, "")
+                cell.value = (prefix + text + suffix) if (prefix or suffix or text) else None
+
+            for field, region in fields.items():
+                place_field(field, region)
+            if page_index == 0:
+                for field, region in first_fields.items():
+                    place_field(field, region)
+            if is_last:
+                for field, region in tail_fields.items():
+                    place_field(field, region)
 
             for offset, row in enumerate(chunk):
                 excel_row = start_row + offset
@@ -343,8 +366,10 @@ def export_detail_workbook(records, config: dict, template_path, directory: Path
     if not config.get("mappings_confirmed"):
         raise ValueError("字段对应关系尚未确认")
     rows = detail_rows(records, config, common)
+    meta_keys = (set(config.get("fields") or {}) | set(config.get("first_fields") or {})
+                 | set(config.get("tail_fields") or {}))
     meta = {key: (common.get(key) or config.get("meta", {}).get(key, ""))
-            for key in (config.get("fields") or {})}
+            for key in meta_keys}
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     stem = stem or config.get("name", "明细表")

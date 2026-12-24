@@ -356,7 +356,13 @@ def load_template(path: Path):
                     if name not in book.sheetnames:
                         raise ValueError(f"模板缺少工作表：{name}")
                 first_sheet = book[sheets["first"]]
-                for field, region in (config.get("fields") or {}).items():
+                field_regions = {}
+                for part in ("fields", "first_fields", "tail_fields"):
+                    section = config.get(part) or {}
+                    if not isinstance(section, dict):
+                        raise ValueError(f"明细表模板 {part} 必须是字典")
+                    field_regions.update(section)
+                for field, region in field_regions.items():
                     try:
                         c1, r1, c2, r2 = range_boundaries(region)
                     except Exception as exc:

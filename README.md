@@ -1,6 +1,6 @@
 # 资料转 Excel 离线工具（精简版）
 
-把客户提供的银行流水明细，按公司自己的回单模板批量填好、逐条核对、导出可打印的 Excel 与 PDF；也支持把多条明细整批套进一份多页明细表模板（如医保、生育缴费明细）导出。
+把客户提供的银行流水明细，按公司自己的回单模板批量填好、逐条核对、导出可打印的 Excel 与 PDF；也支持把多条明细整批套进一份多页明细表模板（如医保、生育、养老、工伤缴费明细）导出。
 
 **Windows 便携版，日常运行完全离线，客户资料不出本机。**
 
@@ -14,7 +14,7 @@
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-109%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-113%20passed-brightgreen">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
 
@@ -38,7 +38,7 @@ IPO 咨询项目里，一个批次常要出几十到上百份银行回单。手�
 | 能力 | 说明 |
 | --- | --- |
 | 批量套版 | 一条 Excel 明细 → 每条一个回单文件，命名规则可配 |
-| 明细表整批导出 | 多条数据整批套进一份多页明细表模板（如医保、生育缴费明细），自动分页、重算合计 |
+| 明细表整批导出 | 多条数据整批套进一份多页明细表模板（医保/生育 12 列、养老/工伤 14 列《社会保险缴费明细表》），自动分页、重算合计、尾页合计与签名 |
 | 字段对应 | 模板字段绑定到「数据列 / 本批公共值 / 固定值」，每批配一次 |
 | 方向推导 | 按转入、转出金额自动判断汇入汇出，付款人与收款人整组互换 |
 | 逐条核对 | 点开一条记录，来源单元格与原值在该行下方展开；改的是输出，不动源文件 |
@@ -164,9 +164,9 @@ excel_entry/          主程序
   ui_kit.py           自绘控件：按钮、菜单、下拉框
   record_table.py     自绘明细表与行内核对区
   runtime.py          离线运行、路径解析、OCR 能力判断
-tests/                109 项自动化测试
-tools/                开发辅助脚本（界面预览、批处理演示等）
-templates/            内置汇入/汇出模板与医保/生育明细模板
+tests/                113 项自动化测试
+tools/                模板生成脚本（医保/生育、养老/工伤）与开发辅助脚本
+templates/            内置汇入/汇出模板与医保/生育/养老/工伤四套明细模板
 examples/demo/        虚构公司的示例模板与数据
 docs/                 架构、模板、构建、使用手册
 ```
