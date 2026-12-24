@@ -14,7 +14,7 @@
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-101%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-107%20passed-brightgreen">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
 
@@ -44,6 +44,7 @@ IPO 咨询项目里，一个批次常要出几十到上百份银行回单。手�
 | 逐条核对 | 点开一条记录，来源单元格与原值在该行下方展开；改的是输出，不动源文件 |
 | 字号自适应 | 长公司名按格宽连续缩放，不会因为多一个字就整档变小 |
 | PDF 导出 | 优先调用本机 WPS 表格（未安装时回退 Microsoft Excel），保留模板分页设置，失败可单独重试 |
+| PDF 叠图 | 批量给文件夹里每份 PDF 叠加固定透明图片（坐标/尺寸按毫米配置，可每页都放或只放指定页），带位置预览，输出到新目录不改源文件 |
 | 单据提取 | 仅支持带文字层的 PDF（直接读文本层）；图片与扫描件需完整版 |
 | 模板校正 | 内置编辑器改字体、对齐、合并、行列尺寸、打印布局 |
 
@@ -155,6 +156,7 @@ excel_entry/          主程序
   template_import.py  导入 xlsx 模板（占位符解析）
   recognition.py      图片/PDF 识别入口（精简版不打包 OCR 运行时）
   pdf_export.py       WPS / Excel COM 转 PDF
+  pdf_stamp.py        批量给 PDF 叠透明图片（新建模/叠指定页）
   detail_workbook.py  明细表整批分页套版引擎
   batch_manifest.py   批次清单
   editors.py          模板校正窗口
@@ -162,7 +164,7 @@ excel_entry/          主程序
   ui_kit.py           自绘控件：按钮、菜单、下拉框
   record_table.py     自绘明细表与行内核对区
   runtime.py          离线运行、路径解析、OCR 能力判断
-tests/                101 项自动化测试
+tests/                107 项自动化测试
 tools/                开发辅助脚本（界面预览、批处理演示等）
 templates/            内置汇入/汇出模板与医保/生育明细模板
 examples/demo/        虚构公司的示例模板与数据

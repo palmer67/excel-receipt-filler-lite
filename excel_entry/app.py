@@ -393,6 +393,7 @@ class App(tk.Tk):
         self.dialogs: dict[str, tk.Toplevel] = {}
         self.filename_pattern = load_settings().get("filename_pattern") or DEFAULT_FILENAME_PATTERN
         self._build()
+        self.load_stamp_settings()
         self.load_bundled_templates()
         self.after(100, self._poll)
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -441,7 +442,7 @@ class App(tk.Tk):
         self.current_page = "fill"
         self.page_labels: dict[str, tk.Label] = {}
         self.page_underlines: dict[str, tk.Frame] = {}
-        for key, text in (("fill", "填写回单模板"), ("convert", "图片 / PDF 提取")):
+        for key, text in (("fill", "填写回单模板"), ("convert", "图片 / PDF 提取"), ("stamp", "PDF 叠图")):
             holder = tk.Frame(header_inner, bg=HEADER_BG)
             holder.pack(side="left", padx=(0, 18))
             label = tk.Label(holder, text=text, bg=HEADER_BG, fg=MUTED,
@@ -462,6 +463,7 @@ class App(tk.Tk):
         self.page_host = tk.Frame(self, bg=WINDOW_BG)
         self.page_host.pack(fill="both", expand=True)
         self.convert_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
+        self.stamp_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
         self.fill_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
         self.fill_tab.pack(fill="both", expand=True)
         self.switch_page("fill")
@@ -487,6 +489,7 @@ class App(tk.Tk):
         self.page_tree.bind("<Double-1>", lambda event: self.edit_page())
         Button(self.convert_tab, text="将选中页加入导出记录", command=self.pages_to_records,
                kind="secondary", bg=WINDOW_BG).pack(anchor="w", pady=8)
+        self._build_stamp_tab()
         # 批次标题：只在有记录时出现，空表交给中间的空状态引导
         self.batch_area = tk.Frame(self.fill_tab, bg=WINDOW_BG)
         self.batch_name = tk.StringVar(value="开始填写回单")
@@ -561,6 +564,297 @@ class App(tk.Tk):
         tk.Label(footer_inner, textvariable=self.template_hint, bg=FOOTER_BG, fg=WEAK,
                  font=(FONT_FAMILY, 9)).pack(side="right")
 
+    def _build_stamp_tab(self):
+        """「PDF 叠图」页签：批量给每份 PDF 叠加固定透明图片，另存到新目录。"""
+        self.stamp_pdf_dir = tk.StringVar(value="")
+        self.stamp_output_dir = tk.StringVar(value="")
+        self.stamp_scope = tk.StringVar(value="all")
+        self.stamp_page = tk.StringVar(value="1")
+        self.stamp_overlays: list[dict] = []
+        self.stamp_preview_label = tk.StringVar(value="")
+        self._stamp_preview_photo = None
+        self._stamp_preview_job = None
+        self.stamp_page.trace_add("write", lambda *_: self.schedule_stamp_preview())
+
+        tk.Label(self.stamp_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9),
+                 justify="left", anchor="w", wraplength=1000,
+                 text="把统一的透明图片批量叠加到文件夹内每份 PDF 上，输出到新目录（不修改原 PDF）。"
+                      "坐标与尺寸单位为毫米，原点在页面左上角；可选每页都放或只放在指定页。").pack(fill="x", pady=(0, 10))
+        body = tk.Frame(self.stamp_tab, bg=WINDOW_BG)
+        body.pack(fill="both", expand=True)
+        left = tk.Frame(body, bg=WINDOW_BG)
+        left.pack(side="left", fill="both", expand=True)
+
+        dirs = tk.Frame(left, bg=WINDOW_BG)
+        dirs.pack(fill="x", pady=(0, 8))
+        dirs.columnconfigure(1, weight=1)
+        tk.Label(dirs, text="PDF 文件夹", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(
+            row=0, column=0, sticky="w", pady=4)
+        Entry(dirs, textvariable=self.stamp_pdf_dir, width=46, bg=WINDOW_BG).grid(
+            row=0, column=1, sticky="ew", padx=(10, 8), pady=4)
+        Button(dirs, text="选择…", command=self.choose_stamp_pdf_dir, kind="secondary",
+               bg=WINDOW_BG, height=28).grid(row=0, column=2, pady=4)
+        tk.Label(dirs, text="输出目录", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(
+            row=1, column=0, sticky="w", pady=4)
+        Entry(dirs, textvariable=self.stamp_output_dir, width=46, bg=WINDOW_BG).grid(
+            row=1, column=1, sticky="ew", padx=(10, 8), pady=4)
+        Button(dirs, text="选择…", command=self.choose_stamp_output_dir, kind="secondary",
+               bg=WINDOW_BG, height=28).grid(row=1, column=2, pady=4)
+
+        scope_row = tk.Frame(left, bg=WINDOW_BG)
+        scope_row.pack(fill="x", pady=(0, 8))
+        tk.Label(scope_row, text="叠图范围", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
+        radio_style = dict(bg=WINDOW_BG, fg=TEXT, activebackground=WINDOW_BG, activeforeground=TEXT,
+                           selectcolor=PANEL_BG, highlightthickness=0, bd=0, font=BODY_FONT)
+        tk.Radiobutton(scope_row, text="每页都放", variable=self.stamp_scope, value="all",
+                       command=self.schedule_stamp_preview, **radio_style).pack(side="left", padx=(10, 4))
+        tk.Radiobutton(scope_row, text="只放在第", variable=self.stamp_scope, value="single",
+                       command=self.schedule_stamp_preview, **radio_style).pack(side="left", padx=(12, 4))
+        Entry(scope_row, textvariable=self.stamp_page, width=5, bg=WINDOW_BG).pack(side="left")
+        tk.Label(scope_row, text="页（从 1 开始；该页不存在的 PDF 会记为失败）", bg=WINDOW_BG,
+                 fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left", padx=(5, 0))
+
+        images_head = tk.Frame(left, bg=WINDOW_BG)
+        images_head.pack(fill="x", pady=(2, 4))
+        tk.Label(images_head, text="叠加图片（每张图在所有目标页的同一位置各叠一次）", bg=WINDOW_BG,
+                 fg=TEXT, font=BODY_FONT).pack(side="left")
+        Button(images_head, text="添加图片", command=self.add_stamp_row, kind="secondary",
+               bg=WINDOW_BG, height=28).pack(side="right")
+        self.stamp_rows_frame = tk.Frame(left, bg=WINDOW_BG)
+        self.stamp_rows_frame.pack(fill="x")
+
+        actions = tk.Frame(left, bg=WINDOW_BG)
+        actions.pack(fill="x", pady=(12, 0))
+        Button(actions, text="开始叠图", command=self.run_stamp, kind="primary",
+               bg=WINDOW_BG, height=32).pack(side="left")
+        tk.Label(actions, text="输出到新目录，源 PDF 保持不变", bg=WINDOW_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 0))
+
+        preview_card = tk.Frame(body, bg=PANEL_BG, highlightbackground=BORDER, highlightthickness=1)
+        preview_card.pack(side="right", fill="y", padx=(14, 0))
+        tk.Label(preview_card, text="位置预览", bg=PANEL_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=12, pady=(10, 6))
+        self.stamp_preview_widget = tk.Label(preview_card, bg=PANEL_BG, fg=MUTED, font=BODY_FONT,
+                                             justify="center", wraplength=280)
+        self.stamp_preview_widget.pack(padx=12, pady=(0, 6))
+        tk.Label(preview_card, textvariable=self.stamp_preview_label, bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 8), justify="left", anchor="w", wraplength=290).pack(
+            anchor="w", padx=12, pady=(0, 10))
+
+    def add_stamp_row(self, data=None):
+        data = data if isinstance(data, dict) else {}
+        image_var = tk.StringVar(value=str(data.get("image") or ""))
+        x_var = tk.StringVar(value="0" if data.get("x") is None else str(data.get("x")))
+        y_var = tk.StringVar(value="0" if data.get("y") is None else str(data.get("y")))
+        width_var = tk.StringVar(value="" if data.get("width") is None else str(data.get("width")))
+        height_var = tk.StringVar(value="" if data.get("height") is None else str(data.get("height")))
+        frame = tk.Frame(self.stamp_rows_frame, bg=WINDOW_BG)
+        frame.pack(fill="x", pady=2)
+        frame.columnconfigure(1, weight=1)
+        label_var = tk.StringVar()
+        tk.Label(frame, textvariable=label_var, bg=WINDOW_BG, fg=MUTED, width=5, anchor="w",
+                 font=(FONT_FAMILY, 9)).grid(row=0, column=0, sticky="w")
+        Entry(frame, textvariable=image_var, width=15, bg=WINDOW_BG).grid(
+            row=0, column=1, sticky="ew", padx=(2, 4))
+        row = {"frame": frame, "label_var": label_var, "image": image_var, "x": x_var,
+               "y": y_var, "width": width_var, "height": height_var}
+        Button(frame, text="选择…", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
+               bg=WINDOW_BG, height=28).grid(row=0, column=2, padx=(0, 6))
+        for offset, (key, text, width) in enumerate((("x", "X", 5), ("y", "Y", 5),
+                                                      ("width", "宽", 5), ("height", "高", 5))):
+            column = 3 + offset * 2
+            tk.Label(frame, text=text, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).grid(
+                row=0, column=column, padx=(2, 2))
+            Entry(frame, textvariable=row[key], width=width, bg=WINDOW_BG).grid(
+                row=0, column=column + 1)
+        Button(frame, text="删除", command=lambda r=row: self.remove_stamp_row(r), kind="quiet",
+               bg=WINDOW_BG, height=28).grid(row=0, column=11, padx=(6, 0))
+        self.stamp_overlays.append(row)
+        self.renumber_stamp_rows()
+        for variable in (image_var, x_var, y_var, width_var, height_var):
+            variable.trace_add("write", lambda *_: self.schedule_stamp_preview())
+        self.schedule_stamp_preview()
+
+    def renumber_stamp_rows(self):
+        for index, row in enumerate(self.stamp_overlays, 1):
+            row["label_var"].set(f"图片{index}")
+
+    def remove_stamp_row(self, row):
+        if row in self.stamp_overlays:
+            self.stamp_overlays.remove(row)
+        try:
+            row["frame"].destroy()
+        except tk.TclError:
+            pass
+        self.renumber_stamp_rows()
+        self.schedule_stamp_preview()
+        self.save_stamp_settings()
+
+    def stamp_config(self):
+        overlays = []
+        for row in self.stamp_overlays:
+            overlays.append({"image": row["image"].get().strip(), "x": row["x"].get().strip(),
+                             "y": row["y"].get().strip(), "width": row["width"].get().strip(),
+                             "height": row["height"].get().strip()})
+        return {"pdf_dir": self.stamp_pdf_dir.get().strip(),
+                "output_dir": self.stamp_output_dir.get().strip(),
+                "scope": self.stamp_scope.get(), "page": self.stamp_page.get().strip(),
+                "overlays": overlays}
+
+    def load_stamp_settings(self):
+        data = load_settings().get("pdf_stamp")
+        data = data if isinstance(data, dict) else {}
+        self.stamp_pdf_dir.set(str(data.get("pdf_dir") or ""))
+        self.stamp_output_dir.set(str(data.get("output_dir") or ""))
+        self.stamp_scope.set("single" if data.get("scope") == "single" else "all")
+        self.stamp_page.set(str(data.get("page") or "1"))
+        items = data.get("overlays")
+        if not isinstance(items, list) or not items:
+            items = [{}, {}]
+        for item in items:
+            self.add_stamp_row(item if isinstance(item, dict) else {})
+        self.schedule_stamp_preview()
+
+    def save_stamp_settings(self):
+        if not hasattr(self, "stamp_rows_frame"):
+            return
+        try:
+            settings = load_settings()
+            settings["pdf_stamp"] = self.stamp_config()
+            save_settings(settings)
+        except Exception:
+            logging.exception("failed to save pdf stamp settings")
+
+    def choose_stamp_pdf_dir(self):
+        directory = filedialog.askdirectory(parent=self, title="选择包含 PDF 的文件夹")
+        if directory:
+            self.stamp_pdf_dir.set(directory)
+            self.schedule_stamp_preview()
+            self.save_stamp_settings()
+
+    def choose_stamp_output_dir(self):
+        directory = filedialog.askdirectory(parent=self, title="选择输出目录（不修改源 PDF）")
+        if directory:
+            self.stamp_output_dir.set(directory)
+            self.save_stamp_settings()
+
+    def choose_stamp_image(self, row):
+        path = filedialog.askopenfilename(
+            parent=self, title="选择要叠加的图片（建议透明 PNG）",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"), ("PNG 图片", "*.png"),
+                       ("所有文件", "*.*")])
+        if path:
+            row["image"].set(str(Path(path).resolve()))
+            self.schedule_stamp_preview()
+            self.save_stamp_settings()
+
+    def schedule_stamp_preview(self):
+        if not hasattr(self, "stamp_preview_widget"):
+            return
+        if self._stamp_preview_job is not None:
+            try:
+                self.after_cancel(self._stamp_preview_job)
+            except tk.TclError:
+                pass
+        self._stamp_preview_job = self.after(300, self.refresh_stamp_preview)
+
+    def refresh_stamp_preview(self):
+        from PIL import ImageTk
+        from .pdf_stamp import list_pdfs, render_preview
+
+        self._stamp_preview_job = None
+        scope = self.stamp_scope.get()
+        page_number = 1
+        if scope == "single":
+            try:
+                page_number = int(self.stamp_page.get().strip())
+            except ValueError:
+                page_number = 0
+            if page_number < 1:
+                self._stamp_preview_photo = None
+                self.stamp_preview_widget.configure(image="", text="页码需填写从 1 开始的整数")
+                self.stamp_preview_label.set("")
+                return
+        pdf_path = None
+        label = "A4 空白页预览（选择 PDF 文件夹后显示第一份 PDF）"
+        directory = self.stamp_pdf_dir.get().strip()
+        if directory and Path(directory).is_dir():
+            pdfs = list_pdfs(directory)
+            if pdfs:
+                pdf_path = pdfs[0]
+                label = (f"预览：{pdfs[0].name} · 第 {page_number} 页" if scope == "single"
+                         else f"预览：{pdfs[0].name} · 第 1 页（每页都放）")
+            else:
+                label = "目录里没有 PDF，按 A4 空白页预览"
+        try:
+            image = render_preview(pdf_path, self.stamp_config()["overlays"], max_width=290,
+                                   max_height=410, page_number=page_number)
+            self._stamp_preview_photo = ImageTk.PhotoImage(image)
+            self.stamp_preview_widget.configure(image=self._stamp_preview_photo, text="")
+            self.stamp_preview_label.set(label)
+        except Exception as exc:
+            self._stamp_preview_photo = None
+            self.stamp_preview_widget.configure(image="", text=f"无法预览：{exc}")
+            self.stamp_preview_label.set(label)
+
+    def run_stamp(self):
+        if not self.editable():
+            return
+        config = self.stamp_config()
+        if not config["pdf_dir"] or not config["output_dir"]:
+            show_warning("请选择目录", "请先选择 PDF 文件夹和输出目录。", parent=self)
+            return
+        if not config["overlays"]:
+            show_warning("请添加图片", "请至少添加一张要叠加的图片。", parent=self)
+            return
+        from .pdf_stamp import list_pdfs, normalize_overlay_configs, normalize_page_scope, stamp_directory
+        try:
+            normalize_overlay_configs(config["overlays"])
+            normalize_page_scope(config["scope"], config["page"])
+        except ValueError as exc:
+            show_warning("叠图参数有误", str(exc), parent=self)
+            return
+        source, output = Path(config["pdf_dir"]).resolve(), Path(config["output_dir"]).resolve()
+        if not source.is_dir():
+            show_warning("目录无效", f"PDF 文件夹不存在：{source}", parent=self)
+            return
+        if source == output:
+            show_warning("输出目录无效", "输出目录不能与 PDF 源目录相同，请选择新目录。", parent=self)
+            return
+        if not list_pdfs(source):
+            show_warning("没有 PDF", "所选 PDF 文件夹里没有 PDF 文件。", parent=self)
+            return
+        self.save_stamp_settings()
+        overlays = config["overlays"]
+
+        def work(progress):
+            return stamp_directory(source, output, overlays, page_mode=config["scope"],
+                                   page_number=config["page"], progress=progress,
+                                   cancel_event=self.cancel_event)
+
+        def complete(result):
+            pages = f"共叠加 {result['stamped_pages']} 页"
+            if result["page_mode"] == "single":
+                pages = f"只叠加第 {result['page_number']} 页，共叠加 {result['stamped_pages']} 页"
+            self.status.set(f"叠图成功 {result['success']}；失败 {result['failed']}；"
+                            f"叠加 {result['stamped_pages']} 页。输出：{result['output_dir']}")
+            message = (f"叠图成功 {result['success']} 份，失败 {result['failed']} 份；{pages}。\n"
+                       f"输出目录：{result['output_dir']}")
+            if result["cancelled"]:
+                message += f"\n已取消，剩余 {result['cancelled']} 份未处理。"
+            failures = [item for item in result["results"] if item["status"] != "成功"]
+            if failures:
+                message += "\n\n失败项：\n" + "\n".join(
+                    f"{item['file']}：{item['error']}" for item in failures[:8])
+                if len(failures) > 8:
+                    message += f"\n… 另有 {len(failures) - 8} 份失败"
+            if failures or result["cancelled"]:
+                show_warning("叠图结果", message, parent=self)
+            else:
+                show_info("叠图结果", message, parent=self)
+
+        self.run_job(work, complete)
+
     def hover_page(self, key, entering):
         """页签悬停：非当前页从弱化转为正文色。"""
         if key == self.current_page:
@@ -568,16 +862,17 @@ class App(tk.Tk):
         self.page_labels[key].configure(fg=TEXT_STRONG if entering else MUTED)
 
     def switch_page(self, key):
-        """切换「填写回单模板」与「图片 / PDF 提取」。"""
+        """切换「填写回单模板」「图片 / PDF 提取」与「PDF 叠图」。"""
         self.current_page = key
         for name, label in self.page_labels.items():
             active = name == key
             label.configure(fg=TEXT_STRONG if active else MUTED,
                             font=(FONT_FAMILY, 10, "bold" if active else "normal"))
             self.page_underlines[name].configure(bg=ACCENT if active else HEADER_BG)
-        for name, frame in (("fill", self.fill_tab), ("convert", self.convert_tab)):
+        for name, frame in (("fill", self.fill_tab), ("convert", self.convert_tab),
+                            ("stamp", self.stamp_tab)):
             if name == key:
-                if name == "convert":
+                if name in ("convert", "stamp"):
                     frame.pack(fill="both", expand=True, padx=16, pady=(14, 10))
                 else:
                     frame.pack(fill="both", expand=True)
@@ -2310,6 +2605,7 @@ class App(tk.Tk):
                 return
         if (self.pages or self.records) and not ask_yes_no("退出", "退出前请保存需要保留的工作进度。现在退出？", parent=self):
             return
+        self.save_stamp_settings()
         self.destroy()
 
 
