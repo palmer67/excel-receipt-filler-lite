@@ -179,6 +179,18 @@
 改动时同步改 `tools/build_detail_template.py` 的 `FONT_DATA` 与两个模板 JSON 的
 `autofit`，重建后复制到 `生育缴费明细.xlsx`。
 
+金额列（H–L 与合计行 I–L）数字格式用 `#,##0.00"  "`（模板常量 `MONEY_FMT`，尾部两个
+引号空格，各约 2pt）：WPS 右对齐默认几乎贴住右边框（约 0.8pt），官方原版留白 5pt，
+加两个空格后数字距右边框约 4.8pt；WPS 不支持 `_)` 占位符，只能这样留白。
+
+纸张大小：官方医保 / 生育 YD 为 **750×595pt（264.6×210mm）**，不是 A4 横向
+（841.85×595.25pt）。WPS 只能按 A4 导出，因此在模板 JSON 配 `pdf_page`
+（`width_pt: 750`、`height_pt: 595`），`detail_workbook._convert_with_check` 转出
+PDF、校验页数并修正 hair 线宽后，调用 `pdf_export.trim_pdf_pages` 把每页水平居中
+裁到 750×595（只缩小不放大，只改 MediaBox，不动内容）：表格左缘 65.4→19.5pt
+（官方 20）、右缘 776.9→731（官方 730），页宽、页边距与官方一致。养老 / 工伤模板
+官方本来就是 A4 横向，不配 `pdf_page`，不受影响。
+
 ### 养老 / 工伤「社会保险缴费明细表」
 
 内置 `templates/养老缴费明细.json` + `.xlsx` 与 `templates/工伤缴费明细.json` + `.xlsx`，

@@ -24,6 +24,9 @@ FONT = "宋体"
 # 账目年月会顶满单元格。STSong（华文宋体）与官方同为比例宽度：8pt「202605-202605」
 # 宽 47.0pt（官方 47.4），9pt 18 位证件号宽 75.6pt（官方 74.8），中文仍为 1em 等宽。
 FONT_DATA = "STSong"
+# 金额列右对齐时 WPS 几乎贴住右边框（约 0.8pt），官方原版留白 5pt；自定义数字格式
+# 末尾加两个引号空格（每个约 2pt）把数字向左推 4pt，落点约 4.8pt，与官方一致。
+MONEY_FMT = '#,##0.00"  "'
 
 # 校准后的版式参数（由 WPS 打印预览实测对版得出，勿随意改动）
 DEFAULTS = {
@@ -136,7 +139,7 @@ def build_data_rows(ws, first_row=6, count=12):
                       valign=vertical, font_name=FONT_DATA)
             else:
                 style(ws, f"{col}{r}", None, size=8, align="right",
-                      valign=vertical, numfmt="#,##0.00", font_name=FONT_DATA)
+                      valign=vertical, numfmt=MONEY_FMT, font_name=FONT_DATA)
 
 
 def build_total_row(ws, r=18):
@@ -146,7 +149,7 @@ def build_total_row(ws, r=18):
     merged(ws, f"E{r}:H{r}")
     style(ws, f"E{r}", None, size=9, border=False)
     for col in "IJKL":
-        style(ws, f"{col}{r}", None, size=8, align="right", numfmt="#,##0.00",
+        style(ws, f"{col}{r}", None, size=8, align="right", numfmt=MONEY_FMT,
               font_name=FONT_DATA)
 
 

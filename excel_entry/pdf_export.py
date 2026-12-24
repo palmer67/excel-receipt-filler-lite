@@ -55,6 +55,54 @@ def normalize_hairline_strokes(pdf_path, width: float = HAIRLINE_PDF_WIDTH_PT) -
             document.close()
 
 
+def trim_pdf_pages(pdf_path, width_pt=None, height_pt=None) -> bool:
+    """把 PDF 各页居中裁剪到指定纸张尺寸（pt），用于对齐官方原件的非 A4 纸张。
+
+    只缩小不放大：目标宽/高小于当前页时才改页面边界（MediaBox）；
+    水平居中裁剪（左右留白相等），垂直保留顶部、裁掉底部多余空白。
+    只改页面边界，不动文字与图形内容；PDF 无法打开或无需处理时返回 False。
+    """
+    try:
+        import pymupdf
+    except ImportError:
+        return False
+    pdf_path = Path(pdf_path)
+    try:
+        document = pymupdf.open(pdf_path)
+    except Exception:
+        return False
+    try:
+        changed = False
+        for page in document:
+            if page.rotation:
+                continue
+            rect = page.rect
+            target_w, target_h = rect.width, rect.height
+            if width_pt and float(width_pt) < rect.width - 0.01:
+                target_w = float(width_pt)
+            if height_pt and float(height_pt) < rect.height - 0.01:
+                target_h = float(height_pt)
+            if abs(target_w - rect.width) < 0.01 and abs(target_h - rect.height) < 0.01:
+                continue
+            left = (rect.width - target_w) / 2.0
+            page.set_mediabox(pymupdf.Rect(left, 0.0, left + target_w, target_h))
+            changed = True
+        if not changed:
+            return False
+        temporary = pdf_path.with_name(pdf_path.name + ".__trim_tmp__.pdf")
+        try:
+            document.save(temporary, garbage=3, deflate=True)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            return False
+        document.close()
+        os.replace(temporary, pdf_path)
+        return True
+    finally:
+        if not document.is_closed:
+            document.close()
+
+
 def convert_excel_to_pdf(xlsx_path: Path, pdf_path: Path):
     """Export a local XLSX copy through WPS Spreadsheets COM automation."""
     try:

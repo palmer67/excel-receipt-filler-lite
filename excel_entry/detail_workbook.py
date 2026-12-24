@@ -21,7 +21,7 @@ from openpyxl.utils import column_index_from_string, get_column_letter, range_bo
 from openpyxl.utils.cell import coordinate_from_string
 
 from .domain import mapped_values, unique_file
-from .pdf_export import convert_excel_to_pdf, normalize_hairline_strokes
+from .pdf_export import convert_excel_to_pdf, normalize_hairline_strokes, trim_pdf_pages
 from .workbooks import fit_font_size
 
 MONEY_FORMAT_HINT = ("0.00", "#,##0")
@@ -357,7 +357,8 @@ def _validate_detail_pdf(pdf_path: Path, expected_pages: int):
         doc.close()
 
 
-def _convert_with_check(xlsx_path: Path, pdf_desired: Path, expected_pages: int) -> Path:
+def _convert_with_check(xlsx_path: Path, pdf_desired: Path, expected_pages: int,
+                        page_size: dict | None = None) -> Path:
     # WPS 首次读取新写出的工作簿偶发列宽缩放异常，转换后校验页数/页面尺寸再重试。
     last_error = None
     for _ in range(3):
@@ -365,6 +366,8 @@ def _convert_with_check(xlsx_path: Path, pdf_desired: Path, expected_pages: int)
         try:
             _validate_detail_pdf(pdf_path, expected_pages)
             normalize_hairline_strokes(pdf_path)
+            if isinstance(page_size, dict):
+                trim_pdf_pages(pdf_path, page_size.get("width_pt"), page_size.get("height_pt"))
             return pdf_path
         except ValueError as exc:
             last_error = exc
@@ -393,7 +396,8 @@ def export_detail_workbook(records, config: dict, template_path, directory: Path
         raise
     summary["pdf_error"] = ""
     try:
-        pdf_path = _convert_with_check(xlsx_path, xlsx_path.with_suffix(".pdf"), summary["pages"])
+        pdf_path = _convert_with_check(xlsx_path, xlsx_path.with_suffix(".pdf"), summary["pages"],
+                                       config.get("pdf_page"))
     except Exception as exc:
         # PDF 转换失败不回滚已生成的 xlsx，由调用方分别报告 Excel / PDF 状态。
         pdf_path = ""

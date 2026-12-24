@@ -111,8 +111,13 @@ def test_detail_template_data_fonts_and_top_alignment_match_official():
             # 合计行数据字体同数据区（合计文字与金额数字收窄，与官方一致）
             assert sheet["A18"].font.name == "STSong" and sheet["D18"].font.name == "STSong"
             assert all(sheet[f"{col}18"].font.name == "STSong" for col in "IJKL")
+            # 金额列数字格式尾部带两个空格占位，右对齐时与右边框留约 4.8pt（官方 5pt）
+            assert sheet["H6"].number_format == '#,##0.00"  "' and sheet["I6"].number_format == '#,##0.00"  "'
+            assert sheet["I18"].number_format == '#,##0.00"  "' and sheet["L18"].number_format == '#,##0.00"  "'
             # 表头中文保持宋体（与原版字形一致，不含数字，宽度无差异）
             assert sheet["C4"].font.name == "宋体" and sheet["G4"].font.name == "宋体"
+        # 官方医保 / 生育明细纸型为 750×595pt（264.6×210mm），会裁掉 A4 左右多出的边距
+        assert config["pdf_page"] == {"width_pt": 750, "height_pt": 595}
         book.close()
 
 
@@ -319,6 +324,63 @@ def test_wps_zero_width_hairline_stroke_rewritten_to_half_point(tmp_path):
     # 再次处理不应重复改写；不存在的文件保持安静
     assert normalize_hairline_strokes(path) is False
     assert normalize_hairline_strokes(tmp_path / "missing.pdf") is False
+
+
+def test_trim_pdf_pages_to_official_paper_size_keeps_content_centered(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    from excel_entry.pdf_export import trim_pdf_pages
+
+    path = tmp_path / "wide.pdf"
+    doc = pymupdf.open()
+    for _ in range(2):
+        page = doc.new_page(width=841.85, height=595.25)
+        page.insert_text((100, 100), "marker", fontsize=10)
+    doc.save(path)
+    doc.close()
+
+    assert trim_pdf_pages(path, 750, 595) is True
+    doc = pymupdf.open(path)
+    for page in doc:
+        assert round(page.rect.width, 2) == 750.0 and round(page.rect.height, 2) == 595.0
+        x0 = page.search_for("marker")[0].x0
+        # 841.85 → 750 水平居中裁剪，左移 (841.85-750)/2 = 45.925pt
+        assert x0 == pytest.approx(100 - 45.925, abs=0.05)
+    doc.close()
+    # 已是目标尺寸时不再改；只缩小不放大
+    assert trim_pdf_pages(path, 750, 595) is False
+    assert trim_pdf_pages(path, 900, 700) is False
+    assert trim_pdf_pages(tmp_path / "missing.pdf", 750, 595) is False
+
+
+def test_export_detail_pdf_uses_template_pdf_page_size(tmp_path, monkeypatch):
+    pymupdf = pytest.importorskip("pymupdf")
+    config, template_path = detail_config()
+    assert config["pdf_page"] == {"width_pt": 750, "height_pt": 595}
+
+    def fake_convert(xlsx, pdf):
+        doc = pymupdf.open()
+        for _ in range(3):
+            page = doc.new_page(width=841.85, height=595.25)
+            page.draw_line(pymupdf.Point(65.4, 71.5), pymupdf.Point(776.9, 71.5),
+                           color=(0, 0, 0), width=1)
+        doc.save(pdf)
+        doc.close()
+        return Path(pdf)
+
+    monkeypatch.setattr(detail_workbook, "convert_excel_to_pdf", fake_convert)
+    xlsx, pdf, summary = detail_workbook.export_detail_workbook(
+        sample_records(), config, template_path, tmp_path, {})
+    assert summary["pdf_error"] == ""
+    doc = pymupdf.open(pdf)
+    assert len(doc) == 3
+    for page in doc:
+        assert round(page.rect.width, 2) == 750.0 and round(page.rect.height, 2) == 595.0
+        # 表格左缘 65.4 → 19.48（官方 20），右缘 776.9 → 730.98（官方 730）
+        ys = sorted({round(item["rect"].y0, 1) for item in page.get_drawings()})
+        xs0 = min(item["rect"].x0 for item in page.get_drawings())
+        xs1 = max(item["rect"].x1 for item in page.get_drawings())
+        assert xs0 == pytest.approx(19.48, abs=0.1) and xs1 == pytest.approx(730.98, abs=0.1)
+    doc.close()
 
 
 def test_pdf_failure_keeps_xlsx_and_reports_error(tmp_path, monkeypatch):
