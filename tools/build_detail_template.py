@@ -126,10 +126,10 @@ def build_header(ws):
 def build_data_rows(ws, first_row=6, count=12):
     for r in range(first_row, first_row + count):
         for col in COLS:
-            # 数据行全部垂直居中（不再把证件号码/账目年月单独顶到上沿——那样
-            # 在 Chrome/WPS 里看数字贴着上边框，已按用户要求改回居中）；
-            # 字体统一用 STSong 复现官方的数字宽度。
-            vertical = "center"
+            # 按官方原版：「证件号码」「账目年月」两列数据顶端对齐（文字贴单元格
+            # 上沿；官方实测距上边 2.2 / 3.0pt，其余列居中留白 7.7pt），
+            # 其余列垂直居中；字体统一用 STSong 复现官方的数字宽度。
+            vertical = "top" if col in "CG" else "center"
             if col == "A":
                 style(ws, f"{col}{r}", None, size=9, align="center",
                       valign=vertical, font_name=FONT_DATA)

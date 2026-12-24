@@ -91,8 +91,8 @@ def test_detail_template_first_page_header_matches_official_positions():
     book.close()
 
 
-def test_detail_template_data_fonts_and_centered_alignment():
-    """整表（表头+数据）统一用 STSong（数字比例宽度与官方 STSong-Light 一致），数据行全部垂直居中。"""
+def test_detail_template_data_fonts_and_official_alignment():
+    """整表（表头+数据）统一用 STSong（数字比例宽度与官方 STSong-Light 一致）；证件号码/账目年月按官方顶端对齐。"""
     for name in ("医保缴费明细", "生育缴费明细"):
         config, workbook_path = load_template(ROOT / "templates" / f"{name}.json")
         # STSong 9pt 的 18 位证件号实测 75.6pt、17 位+X 76.5~77.7pt，usable 82 保证不再被缩到 8.25
@@ -103,8 +103,9 @@ def test_detail_template_data_fonts_and_centered_alignment():
             for col in "ABCDEFGHIJKL":
                 cell = sheet[f"{col}6"]
                 assert cell.font.name == "STSong", (name, sheet_name, col)
-                # 账目年月/证件号码也曾改成顶端对齐，会贴住上边框，现统一居中
-                assert cell.alignment.vertical == "center", (name, sheet_name, col)
+                # 与官方原版一致：证件号码/账目年月顶端对齐、其余居中（不是为好看改居中）
+                expected_vertical = "top" if col in "CG" else "center"
+                assert cell.alignment.vertical == expected_vertical, (name, sheet_name, col)
             # 字号保持原样：序号/中文列 9pt，费款所属期/账目年月/金额列 8pt
             assert sheet["A6"].font.sz == 9 and sheet["B6"].font.sz == 9 and sheet["C6"].font.sz == 9
             assert sheet["F6"].font.sz == 8 and sheet["G6"].font.sz == 8 and sheet["I6"].font.sz == 8
