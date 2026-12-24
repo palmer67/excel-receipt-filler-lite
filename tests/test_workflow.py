@@ -1251,6 +1251,54 @@ def test_import_range_prefill_prefers_remembered_then_template_defaults_then_gue
     assert resolve_import_range(info) == (3, 4, 36, "guess")
 
 
+def test_empty_state_template_selector_lists_and_switches_template():
+    from types import SimpleNamespace
+    from excel_entry.app import App, template_names
+
+    templates = [({"name": "医保缴费明细"}, Path("medical.json")),
+                 ({"name": "生育缴费明细"}, Path("birth.json"))]
+    assert template_names(templates) == ["医保缴费明细", "生育缴费明细"]
+
+    class Box:
+        def __init__(self, index):
+            self.index, self.values = index, []
+
+        def current(self):
+            return self.index
+
+        def __setitem__(self, key, value):
+            if key == "values":
+                self.values = list(value)
+
+    class Variable:
+        def __init__(self):
+            self.value = ""
+
+        def get(self):
+            return self.value
+
+        def set(self, value):
+            self.value = value
+
+    dummy = SimpleNamespace(templates=templates, empty_template_box=Box(1),
+                            empty_template=Variable(), chosen=[])
+    dummy.current_template = lambda: 0
+    dummy.choose_template = lambda index: dummy.chosen.append(index)
+
+    App.refresh_empty_template_selector(dummy)
+    assert dummy.empty_template_box.values == ["医保缴费明细", "生育缴费明细"]
+    assert dummy.empty_template.value == "医保缴费明细"
+
+    App.on_empty_template_selected(dummy)
+    assert dummy.chosen == [1]
+
+    # 下拉未记录索引时按显示名回退匹配
+    dummy.empty_template_box = Box(-1)
+    dummy.empty_template.set("生育缴费明细")
+    App.on_empty_template_selected(dummy)
+    assert dummy.chosen == [1, 1]
+
+
 def test_remember_import_range_is_per_template_and_does_not_mutate_input():
     from excel_entry.app import remembered_import_range, remember_import_range
 

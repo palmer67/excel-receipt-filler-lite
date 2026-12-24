@@ -29,6 +29,7 @@ from .theme import (ACCENT, ACCENT_TEXT, BODY_FONT, BORDER, DANGER_TEXT, FONT_FA
                     apply_window_theme)
 from .ui_kit import (CARD_DIVIDER, Button, Combobox, Entry, MenuPopup, menu_group, menu_item,
                      menu_sep, rounded_photo)
+
 from .record_table import RecordTable, status_kind
 from .template_import import import_template, reject_unsupported_shapes
 from .ui_dialogs import (DIALOG_BG, ask_integer, ask_text, ask_yes_no, show_error, show_info,
@@ -208,6 +209,10 @@ def keep_page_imports(imported):
 
 
 IMPORT_RANGES_KEY = "import_ranges"
+
+
+def template_names(templates):
+    return [str(config.get("name") or "") for config, _path in templates]
 
 
 def template_import_key(config):
@@ -519,6 +524,16 @@ class App(tk.Tk):
                bg=WINDOW_BG).pack(side="left")
         Button(start_row, text="打开已有进度", command=self.open_session, kind="secondary",
                bg=WINDOW_BG).pack(side="left", padx=(8, 0))
+        # 空状态也允许先选输出模板：导入预填与成功后的参数记忆都按所选模板走
+        template_row = tk.Frame(self.empty_state, bg=WINDOW_BG)
+        template_row.pack(pady=(14, 0))
+        tk.Label(template_row, text="输出模板", bg=WINDOW_BG, fg=MUTED, font=BODY_FONT).pack(
+            side="left", padx=(0, 8))
+        self.empty_template = tk.StringVar()
+        self.empty_template_box = Combobox(template_row, textvariable=self.empty_template, values=(),
+                                           width=22, bg=WINDOW_BG, state="readonly")
+        self.empty_template_box.pack(side="left")
+        self.empty_template_box.bind("<<ComboboxSelected>>", self.on_empty_template_selected)
         self.empty_state.place(relx=0.5, rely=0.44, anchor="center")
         # 筛掉全部记录时的提示：只剩表头会让人以为卡住了
         self.table_hint = tk.Label(card, text="", bg=PANEL_BG, fg=MUTED, font=BODY_FONT)
@@ -620,7 +635,24 @@ class App(tk.Tk):
             return
         self.template_index = index
         self.status.set(f"输出模板已切换为：{self.templates[index][0]['name']}")
+        self.refresh_empty_template_selector()
         self.refresh_records()
+
+    def refresh_empty_template_selector(self):
+        """空状态的输出模板下拉与当前模板保持同步。"""
+        names = template_names(self.templates)
+        self.empty_template_box["values"] = names
+        index = self.current_template()
+        self.empty_template.set(names[index] if index is not None and index < len(names) else "")
+
+    def on_empty_template_selected(self, _event=None):
+        index = self.empty_template_box.current()
+        if not (0 <= index < len(self.templates)):
+            names = template_names(self.templates)
+            name = self.empty_template.get()
+            index = names.index(name) if name in names else -1
+        if 0 <= index < len(self.templates):
+            self.choose_template(index)
 
     def unexported_record_count(self):
         auto_skipped = set()
@@ -1296,6 +1328,7 @@ class App(tk.Tk):
             self.template_index = min(max(0, old), len(self.templates) - 1)
         else:
             self.template_index = -1
+        self.refresh_empty_template_selector()
         self.refresh_records()
 
     def reload_templates(self):
