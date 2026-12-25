@@ -530,3 +530,58 @@ def test_export_revalidates_stale_missing_info(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="未通过校验"):
         detail_batch.export_batch_items([item], tmp_path / "out")
     assert item.missing_fields and "单位名称" in item.missing_fields
+
+
+def test_export_batch_items_xlsx_only_skips_pdf_and_converter(tmp_path, monkeypatch):
+    def _forbid_converter(*args, **kwargs):
+        raise AssertionError("仅导出 xlsx 时不应启动 PDF 转换器")
+
+    monkeypatch.setattr(detail_batch, "PdfConverter", _forbid_converter)
+    config, template_path = template_map()["工伤缴费明细"]
+    src = tmp_path / "焦点202605工伤保险-GH.xlsx"
+    write_injury_source(src, count=5)
+    item = detail_batch.scan_detail_file(src, src.name, config, template_path)
+    assert item.ok, item.errors
+
+    out = tmp_path / "out_xlsx"
+    result = detail_batch.export_batch_items([item], out, export_format="xlsx")
+    assert result["success"] == 1 and result["failed"] == 0
+    assert sorted(p.name for p in out.iterdir()) == ["工伤缴费明细_202605.xlsx", "批量导出核对表.csv"]
+    assert result["results"][0]["xlsx"] == "工伤缴费明细_202605.xlsx"
+    assert result["results"][0]["pdf"] == ""
+
+    # 目录里已有同名 pdf 时不影响仅导出 xlsx 到同一目录（xlsx 需不存在）
+    with pytest.raises(ValueError, match="已有同名文件"):
+        detail_batch.export_batch_items([item], out, export_format="xlsx")
+    with pytest.raises(ValueError, match="导出格式"):
+        detail_batch.export_batch_items([item], tmp_path / "out_bad", export_format="doc")
+
+
+def test_export_batch_items_pdf_only_leaves_no_xlsx_in_output(tmp_path, monkeypatch):
+    seen_xlsx = []
+
+    class _RecordingConverter(_FakePdfConverter):
+        def export(self, xlsx, pdf):
+            seen_xlsx.append(Path(xlsx))
+            return super().export(xlsx, pdf)
+
+    monkeypatch.setattr(detail_batch, "PdfConverter", _RecordingConverter)
+    monkeypatch.setattr(detail_batch, "finalize_detail_pdf", lambda *args, **kwargs: None)
+    config, template_path = template_map()["工伤缴费明细"]
+    src = tmp_path / "焦点202605工伤保险-GH.xlsx"
+    write_injury_source(src, count=5)
+    item = detail_batch.scan_detail_file(src, src.name, config, template_path)
+    assert item.ok, item.errors
+
+    out = tmp_path / "out_pdf"
+    out.mkdir()
+    # 同名 xlsx 已存在也不拦仅 PDF 导出，且不会被覆盖
+    (out / "工伤缴费明细_202605.xlsx").write_bytes(b"keep me")
+    result = detail_batch.export_batch_items([item], out, export_format="pdf")
+    assert result["success"] == 1 and result["failed"] == 0
+    assert (out / "工伤缴费明细_202605.xlsx").read_bytes() == b"keep me"
+    assert (out / "工伤缴费明细_202605.pdf").exists()
+    assert result["results"][0]["xlsx"] == "" and result["results"][0]["pdf"] == "工伤缴费明细_202605.pdf"
+    # 中间 xlsx 放在临时目录且已自动清理
+    assert len(seen_xlsx) == 1 and out not in seen_xlsx[0].parents
+    assert not seen_xlsx[0].exists()

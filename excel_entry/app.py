@@ -911,6 +911,7 @@ class App(tk.Tk):
         self.batch_output_dir = tk.StringVar(value="")
         self.batch_recursive = tk.BooleanVar(value=True)
         self.batch_template_choice = tk.StringVar(value=detail_batch.AUTO_TEMPLATE)
+        self.batch_export_format = tk.StringVar(value="both")
         self.batch_detail_summary = tk.StringVar(value="选择源文件夹后自动扫描校验；全部通过才会导出")
         self.batch_items: list = []
         self._batch_output_auto = True
@@ -981,6 +982,10 @@ class App(tk.Tk):
         actions.pack(fill="x")
         Button(actions, text="开始批量导出", command=self.run_batch_export, kind="primary",
                bg=WINDOW_BG, height=32).pack(side="left")
+        tk.Label(actions, text="导出格式：", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left", padx=(12, 2))
+        for value, label in (("pdf", "仅 PDF"), ("xlsx", "仅 xlsx"), ("both", "全部导出（xlsx + PDF）")):
+            ttk.Radiobutton(actions, text=label, value=value,
+                            variable=self.batch_export_format).pack(side="left", padx=(2, 2))
         Button(actions, text="查看 / 编辑单位信息", command=self.open_batch_item_editor,
                kind="secondary", bg=WINDOW_BG, height=32).pack(side="left", padx=(8, 0))
         tk.Label(actions, text="双击任意行查看/修改提取的单位信息；输出目录不能与源文件夹相同，源文件不会被修改",
@@ -1351,19 +1356,24 @@ class App(tk.Tk):
         except OSError:
             pass
 
+        export_format = self.batch_export_format.get()
+        format_label = detail_batch.EXPORT_FORMAT_LABELS.get(export_format, export_format)
+
         def work(progress):
             return detail_batch.export_batch_items(items, output, progress=progress,
-                                                    cancel_event=self.cancel_event)
+                                                    cancel_event=self.cancel_event,
+                                                    export_format=export_format)
 
         def complete(result):
             by_source = {entry["relative"]: entry for entry in result["results"]}
             tree = self.batch_tree
+            ok_label = {"pdf": "已导出 PDF", "xlsx": "已导出 xlsx"}.get(export_format, "已导出")
             for row_id, item in zip(tree.get_children(), items):
                 entry = by_source.get(item.relative)
                 if entry is None:
                     continue
                 if entry["status"] == "成功":
-                    label, tag = f"已导出（{entry['pages']} 页）", "ok"
+                    label, tag = f"{ok_label}（{entry['pages']} 页）", "ok"
                 elif entry["status"] == "已取消":
                     label, tag = "已取消", "muted"
                 else:
@@ -1374,7 +1384,7 @@ class App(tk.Tk):
                                    f"已取消 {result['cancelled']}（共 {result['total']} 份）")
             self.status.set(f"批量明细导出：成功 {result['success']}；失败 {result['failed']}；"
                             f"已取消 {result['cancelled']}。输出：{result['directory']}")
-            message = (f"批量导出成功 {result['success']} 份，失败 {result['failed']} 份"
+            message = (f"{format_label}：成功 {result['success']} 份，失败 {result['failed']} 份"
                        + (f"，已取消 {result['cancelled']} 份" if result["cancelled"] else "")
                        + f"。\n输出目录：{result['directory']}\n核对表：{Path(result['report']).name}")
             failures = [entry for entry in result["results"] if entry["status"] != "成功"]
