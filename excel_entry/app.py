@@ -17,6 +17,7 @@ from tkinter import filedialog, ttk
 from openpyxl import load_workbook
 
 from . import detail_batch
+from . import stamp_presets
 from .domain import (DEFAULT_FILENAME_PATTERN, FILENAME_FIELDS, Record, Value, build_export_name,
                      direction_and_issues, money, record_dict, record_from_dict, save_json, unique_file)
 from .batch_manifest import build_batch_manifest
@@ -633,6 +634,22 @@ class App(tk.Tk):
         Button(dirs, text="选目录…", command=self.choose_stamp_output_dir, kind="secondary",
                bg=WINDOW_BG, height=28).grid(row=1, column=2, pady=4)
 
+        preset_bar = tk.Frame(left, bg=WINDOW_BG)
+        preset_bar.pack(fill="x", pady=(0, 4))
+        tk.Label(preset_bar, text="险种位置预设：", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
+        self.stamp_preset_choice = tk.StringVar(value=stamp_presets.preset_labels()[0])
+        self.stamp_preset_box = Combobox(preset_bar, textvariable=self.stamp_preset_choice,
+                                         values=stamp_presets.preset_labels(), width=16,
+                                         bg=WINDOW_BG, state="readonly")
+        self.stamp_preset_box.pack(side="left", padx=(6, 6))
+        Button(preset_bar, text="套用预设", command=self.apply_stamp_preset, kind="secondary",
+               bg=WINDOW_BG, height=28).pack(side="left")
+        self.stamp_preset_default_img = tk.BooleanVar(value=False)
+        ttk.Checkbutton(preset_bar, text="强制用内置默认图", variable=self.stamp_preset_default_img).pack(
+            side="left", padx=(8, 0))
+        tk.Label(left, text="二维码预设为带白边原图；换公司只需改图片路径（自动记住该险种用图），位置尺寸保持不变。",
+                 bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 8), anchor="w").pack(fill="x", pady=(0, 4))
+
         images_head = tk.Frame(left, bg=WINDOW_BG)
         images_head.pack(fill="x", pady=(2, 4))
         tk.Label(images_head, text="叠加图片（每张图可单独设置放置页：留空 = 每页都放，填数字 = 只放该页；"
@@ -670,7 +687,8 @@ class App(tk.Tk):
             row=0, column=1, sticky="ew", padx=(2, 4))
         row = {"frame": frame, "label_var": label_var, "image": image_var, "x": x_var,
                "y": y_var, "width": width_var, "height": height_var, "page": page_var,
-               "below": below_var}
+               "below": below_var, "preset_key": data.get("preset_key"),
+               "preset_role": data.get("preset_role")}
         Button(frame, text="选择…", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
                bg=WINDOW_BG, height=28).grid(row=0, column=2, padx=(0, 6))
         for offset, (key, text, width) in enumerate((("x", "X", 5), ("y", "Y", 5),
@@ -750,9 +768,40 @@ class App(tk.Tk):
         try:
             settings = load_settings()
             settings["pdf_stamp"] = self.stamp_config()
+            row_cfgs = [{"image": row["image"].get(), "preset_key": row.get("preset_key"),
+                         "preset_role": row.get("preset_role")} for row in self.stamp_overlays]
+            stamp_presets.remember_preset_images(settings, row_cfgs, self.stamp_overlays)
             save_settings(settings)
         except Exception:
             logging.exception("failed to save pdf stamp settings")
+
+    def apply_stamp_preset(self):
+        """一键填入所选险种的章/二维码位置预设，并沿用该险种上次改过的图片路径。"""
+        label = self.stamp_preset_choice.get()
+        key = stamp_presets.preset_key_for_label(label)
+        non_empty = sum(1 for row in self.stamp_overlays if row["image"].get().strip())
+        if non_empty and not ask_yes_no(
+                "套用险种预设",
+                f"将用「{label}」的位置预设替换当前 {non_empty} 行已填图片。\n"
+                "自动沿用该险种上次改过的图片路径（勾选「强制用内置默认图」则用内置图）。\n\n是否替换？",
+                parent=self, confirm_text="替换并套用"):
+            return
+        for row in list(self.stamp_overlays):
+            self.stamp_overlays.remove(row)
+            try:
+                row["frame"].destroy()
+            except tk.TclError:
+                pass
+        saved = load_settings().get("stamp_presets", {})
+        saved = saved.get(key, {}) if isinstance(saved, dict) else {}
+        rows = stamp_presets.preset_overlay_rows(
+            key, saved_images=saved, use_default_images=bool(self.stamp_preset_default_img.get()))
+        for item in rows:
+            self.add_stamp_row(item)
+        self.renumber_stamp_rows()
+        self.schedule_stamp_preview()
+        self.save_stamp_settings()
+        self.status.set(f"已套用「{label}」叠图位置预设（坐标单位 mm；改图片路径会自动记住）")
 
     def choose_stamp_pdf_dir(self):
         directory = filedialog.askdirectory(parent=self, title="选择包含 PDF 的文件夹")
