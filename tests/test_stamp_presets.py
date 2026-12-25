@@ -74,3 +74,59 @@ def test_stamp_pdf_with_injury_preset_on_sample(tmp_path):
     dest = tmp_path / "stamped.pdf"
     pages = pdf_stamp.stamp_pdf(sample, dest, rows)
     assert pages >= 1 and dest.is_file() and dest.stat().st_size > 0
+
+
+def test_builtin_default_image_never_overwrites_saved_custom_image():
+    settings = {}
+    stamp_presets.save_preset_role_image(settings, "养老", "stamp", "D:/co/new_stamp.png")
+    # 勾选了「本次套用强制用内置图」生成行后保存设置，不能把自定义记忆覆盖成内置图
+    builtin_rows = stamp_presets.preset_overlay_rows("pension", use_default_images=True)
+    cfgs = [{"image": r["image"], "preset_key": r["preset_key"], "preset_role": r["preset_role"]}
+            for r in builtin_rows]
+    stamp_presets.remember_preset_images(settings, cfgs, builtin_rows)
+    assert stamp_presets.saved_images_for(settings, "养老")["stamp"] == "D:/co/new_stamp.png"
+    # 清空自定义即恢复内置
+    stamp_presets.save_preset_role_image(settings, "pension", "stamp", "")
+    assert "stamp" not in stamp_presets.saved_images_for(settings, "pension")
+
+
+def test_role_image_picker_changes_only_matching_row(monkeypatch):
+    import tkinter as tk
+    from excel_entry import app as app_module
+    from excel_entry.app import App
+
+    try:
+        root = tk.Tk()
+        root.withdraw()
+    except tk.TclError:
+        pytest.skip("无显示环境，跳过 Tk 测试")
+
+    store = {"stamp_presets": {}}
+    monkeypatch.setattr(app_module, "load_settings", lambda: store)
+    monkeypatch.setattr(app_module, "save_settings", lambda s: None)
+
+    fake = type("FakeApp", (), {
+        "stamp_overlays": [],
+        "schedule_stamp_preview": lambda self: None,
+        "save_stamp_settings": lambda self: None,
+    })()
+    fake.status = tk.StringVar()
+    # 先用养老预设建 2 行，再模拟手动改过坐标（确保换图不动坐标）
+    for cfg in stamp_presets.preset_overlay_rows("pension"):
+        fake_row = {k: tk.StringVar(value=str(v)) for k, v in cfg.items() if k in ("image", "x", "y", "width", "height", "page")}
+        fake_row["preset_key"], fake_row["preset_role"] = cfg["preset_key"], cfg["preset_role"]
+        fake.stamp_overlays.append(fake_row)
+
+    seal_spec = next(s for s in stamp_presets.preset_item_specs("pension") if s["role"] == "stamp")
+    qr_var = tk.StringVar(value=fake.stamp_overlays[0]["image"].get())
+    monkeypatch.setattr(app_module.filedialog, "askopenfilename", lambda **kw: "D:/new_co/stamp_only.png")
+    App.choose_stamp_preset_role_image(fake, "pension", seal_spec, qr_var)
+
+    # 只有公章行图片变了，二维码行完全没动；两行坐标都没动
+    assert fake.stamp_overlays[0]["image"].get().endswith("养老工伤二维码.png")
+    assert fake.stamp_overlays[1]["image"].get() == "D:\\new_co\\stamp_only.png" or \
+        fake.stamp_overlays[1]["image"].get().endswith("stamp_only.png")
+    assert fake.stamp_overlays[1]["x"].get() == "222.21"
+    assert fake.stamp_overlays[1]["y"].get() == "30.18"
+    assert store["stamp_presets"]["pension"]["stamp"].endswith("stamp_only.png")
+    root.destroy()

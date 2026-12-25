@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from .runtime import resource_root
 
 STAMP_PRESET_ORDER = ("pension", "injury", "medical", "maternity")
@@ -55,6 +57,7 @@ STAMP_PRESETS = {
 }
 
 _LABEL_TO_KEY = {spec["label"]: key for key, spec in STAMP_PRESETS.items()}
+_LABEL_TO_KEY.update({"养老": "pension", "工伤": "injury", "医保": "medical", "生育": "maternity"})
 
 
 def preset_key_for_label(label: str) -> str:
@@ -97,17 +100,51 @@ def preset_overlay_rows(label_or_key: str, saved_images: dict | None = None,
     return rows
 
 
-def remember_preset_images(settings: dict, rows_config: list[dict],
-                           rows_runtime: list[dict]) -> dict:
-    """从叠图行中收集带预设标记的自定义图片路径，更新 settings['stamp_presets'] 并返回该字典。"""
+def preset_item_specs(label_or_key: str) -> list[dict]:
+    return [dict(item) for item in STAMP_PRESETS[preset_key_for_label(label_or_key)]["items"]]
+
+
+def saved_images_for(settings: dict, label_or_key: str) -> dict:
+    key = preset_key_for_label(label_or_key)
+    store = settings.get("stamp_presets") if isinstance(settings, dict) else None
+    saved = store.get(key) if isinstance(store, dict) else None
+    return {k: str(v).strip() for k, v in saved.items() if v} if isinstance(saved, dict) else {}
+
+
+def save_preset_role_image(settings: dict, label_or_key: str, role: str, image: str) -> dict:
+    """显式保存某险种某角色（qr/stamp）的自定义图片；image 为空则清除自定义、恢复内置默认。"""
+    key = preset_key_for_label(label_or_key)
     store = settings.get("stamp_presets")
     store = {k: dict(v) for k, v in store.items() if isinstance(v, dict)} if isinstance(store, dict) else {}
+    bucket = store.setdefault(key, {})
+    image = str(image or "").strip()
+    if image:
+        bucket[role] = image
+    else:
+        bucket.pop(role, None)
+    settings["stamp_presets"] = store
+    return settings
+
+
+def remember_preset_images(settings: dict, rows_config: list[dict],
+                           rows_runtime: list[dict]) -> dict:
+    """从叠图行中收集带预设标记的自定义图片路径，更新 settings['stamp_presets'] 并返回该字典。
+
+    注意：若行里用的是内置默认图，不覆盖用户已保存的自定义路径——否则勾选
+    「强制用内置默认图」后保存设置会把换公司自定义的图片记忆冲掉。
+    """
+    store = settings.get("stamp_presets")
+    store = {k: dict(v) for k, v in store.items() if isinstance(v, dict)} if isinstance(store, dict) else {}
+    defaults_by_key_role = {
+        (key, spec["role"]): str(Path(default_preset_image(spec["file"])).resolve())
+        for key, preset in STAMP_PRESETS.items() for spec in preset["items"]
+    }
     for row_runtime, cfg in zip(rows_runtime, rows_config):
         key = cfg.get("preset_key") or row_runtime.get("preset_key")
         role = cfg.get("preset_role") or row_runtime.get("preset_role")
         if key in STAMP_PRESETS and role:
             image = str(cfg.get("image") or "").strip()
-            if image:
+            if image and str(Path(image).resolve()) != defaults_by_key_role.get((key, role)):
                 store.setdefault(key, {})[role] = image
     settings["stamp_presets"] = store
     return store

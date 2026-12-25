@@ -645,10 +645,14 @@ class App(tk.Tk):
         Button(preset_bar, text="套用预设", command=self.apply_stamp_preset, kind="secondary",
                bg=WINDOW_BG, height=28).pack(side="left")
         self.stamp_preset_default_img = tk.BooleanVar(value=False)
-        ttk.Checkbutton(preset_bar, text="强制用内置默认图", variable=self.stamp_preset_default_img).pack(
+        ttk.Checkbutton(preset_bar, text="本次套用强制用内置图", variable=self.stamp_preset_default_img).pack(
             side="left", padx=(8, 0))
-        tk.Label(left, text="二维码预设为带白边原图；换公司只需改图片路径（自动记住该险种用图），位置尺寸保持不变。",
+        self.stamp_preset_img_frame = tk.Frame(left, bg=WINDOW_BG)
+        self.stamp_preset_img_frame.pack(fill="x", pady=(0, 2))
+        tk.Label(left, text="上方按险种单独换图（只换图片、位置尺寸不动，自动记忆）；下方每行也可单独微调。",
                  bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 8), anchor="w").pack(fill="x", pady=(0, 4))
+        self.stamp_preset_box.bind("<<ComboboxSelected>>", lambda _e: self._refresh_stamp_preset_role_pickers())
+        self._refresh_stamp_preset_role_pickers()
 
         images_head = tk.Frame(left, bg=WINDOW_BG)
         images_head.pack(fill="x", pady=(2, 4))
@@ -775,33 +779,111 @@ class App(tk.Tk):
         except Exception:
             logging.exception("failed to save pdf stamp settings")
 
+    def _refresh_stamp_preset_role_pickers(self):
+        """按当前下拉险种展示该险种专属的图片槽位（养老/工伤 2 个：二维码+公章；医保/生育 1 个：公章）。"""
+        frame = getattr(self, "stamp_preset_img_frame", None)
+        if frame is None:
+            return
+        for child in list(frame.winfo_children()):
+            child.destroy()
+        key = stamp_presets.preset_key_for_label(self.stamp_preset_choice.get())
+        settings = load_settings()
+        saved = stamp_presets.saved_images_for(settings, key)
+        use_builtin = bool(self.stamp_preset_default_img.get())
+        specs = stamp_presets.preset_item_specs(key)
+        for index, spec in enumerate(specs):
+            default_img = stamp_presets.default_preset_image(spec["file"])
+            current_img = default_img if (use_builtin or not saved.get(spec["role"])) else saved[spec["role"]]
+            var = tk.StringVar(value=current_img)
+            scope_text = "仅第1页" if spec["page"] else "每页"
+            tk.Label(frame, text=f"{spec['role_label']}（{scope_text}）：", bg=WINDOW_BG, fg=TEXT,
+                     font=(FONT_FAMILY, 9)).grid(row=index, column=0, sticky="w", pady=1)
+            Entry(frame, textvariable=var, width=34, bg=WINDOW_BG).grid(
+                row=index, column=1, sticky="ew", padx=(4, 4), pady=1)
+            frame.columnconfigure(1, weight=1)
+            Button(frame, text="选图…", kind="secondary", bg=WINDOW_BG, height=26,
+                   command=lambda k=key, s=spec, v=var: self.choose_stamp_preset_role_image(k, s, v)
+                   ).grid(row=index, column=2, padx=(0, 4), pady=1)
+            Button(frame, text="恢复内置图", kind="quiet", bg=WINDOW_BG, height=26,
+                   command=lambda k=key, s=spec, d=default_img: self.reset_stamp_preset_role_image(k, s, d)
+                   ).grid(row=index, column=3, pady=1)
+
+    def choose_stamp_preset_role_image(self, key, spec, var):
+        path = filedialog.askopenfilename(
+            parent=self, title=f"选择「{spec['role_label']}」图片（建议透明 PNG）",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"), ("PNG 图片", "*.png"),
+                       ("所有文件", "*.*")])
+        if not path:
+            return
+        image = str(Path(path).resolve())
+        var.set(image)
+        settings = load_settings()
+        stamp_presets.save_preset_role_image(settings, key, spec["role"], image)
+        save_settings(settings)
+        # 若下方列表里已有该险种该角色的行，只改对应那一行的图片，位置/尺寸/页码不动
+        updated_rows = []
+        for idx, row in enumerate(self.stamp_overlays, 1):
+            if row.get("preset_key") == key and row.get("preset_role") == spec["role"]:
+                row["image"].set(image)
+                updated_rows.append(idx)
+        self.save_stamp_settings()
+        self.schedule_stamp_preview()
+        if updated_rows:
+            self.status.set(f"已只替换下方第 {'、'.join(map(str, updated_rows))} 行（{spec['role_label']}）的图片，位置尺寸未动，并已记住")
+        else:
+            self.status.set(f"已记住该险种「{spec['role_label']}」用图，点「套用预设」时生效")
+
+    def reset_stamp_preset_role_image(self, key, spec, default_image):
+        settings = load_settings()
+        stamp_presets.save_preset_role_image(settings, key, spec["role"], "")
+        save_settings(settings)
+        self._refresh_stamp_preset_role_pickers()
+        for row in self.stamp_overlays:
+            if row.get("preset_key") == key and row.get("preset_role") == spec["role"]:
+                row["image"].set(default_image)
+        self.save_stamp_settings()
+        self.schedule_stamp_preview()
+        self.status.set(f"已把该险种「{spec['role_label']}」恢复为内置默认图片")
+
     def apply_stamp_preset(self):
         """一键填入所选险种的章/二维码位置预设，并沿用该险种上次改过的图片路径。"""
         label = self.stamp_preset_choice.get()
         key = stamp_presets.preset_key_for_label(label)
-        non_empty = sum(1 for row in self.stamp_overlays if row["image"].get().strip())
-        if non_empty and not ask_yes_no(
-                "套用险种预设",
-                f"将用「{label}」的位置预设替换当前 {non_empty} 行已填图片。\n"
-                "自动沿用该险种上次改过的图片路径（勾选「强制用内置默认图」则用内置图）。\n\n是否替换？",
-                parent=self, confirm_text="替换并套用"):
-            return
+        non_empty = [row for row in self.stamp_overlays if row["image"].get().strip()]
+        already_this_preset = bool(non_empty) and all(row.get("preset_key") == key for row in non_empty)
+        if non_empty and not already_this_preset:
+            new_specs = stamp_presets.preset_item_specs(key)
+            lines = []
+            for spec in new_specs:
+                where = f"只放第 {spec['page']} 页" if spec["page"] else "每页都放"
+                lines.append(f"  - {spec['role_label']}：{where}，X={spec['x']}、Y={spec['y']}")
+            use_img_note = ("本次勾选了「强制用内置图」，将先用内置图填入（不会抹掉已记忆的自定义图）。"
+                            if self.stamp_preset_default_img.get()
+                            else "图片自动用上方为该险种选好的图（没选过则用内置图）。")
+            if not ask_yes_no(
+                    "套用险种预设",
+                    f"「{label}」固定需要 {len(new_specs)} 行图，套用后下方列表会变成：\n"
+                    + "\n".join(lines) + "\n\n"
+                    f"下方当前已填的 {len(non_empty)} 行会被上面 {len(new_specs)} 行替换（位置坐标自动填好）。\n"
+                    + use_img_note + "\n\n是否替换？",
+                    parent=self, confirm_text="替换并套用"):
+                return
         for row in list(self.stamp_overlays):
             self.stamp_overlays.remove(row)
             try:
                 row["frame"].destroy()
             except tk.TclError:
                 pass
-        saved = load_settings().get("stamp_presets", {})
-        saved = saved.get(key, {}) if isinstance(saved, dict) else {}
+        saved = stamp_presets.saved_images_for(load_settings(), key)
         rows = stamp_presets.preset_overlay_rows(
             key, saved_images=saved, use_default_images=bool(self.stamp_preset_default_img.get()))
         for item in rows:
             self.add_stamp_row(item)
         self.renumber_stamp_rows()
+        self._refresh_stamp_preset_role_pickers()
         self.schedule_stamp_preview()
         self.save_stamp_settings()
-        self.status.set(f"已套用「{label}」叠图位置预设（坐标单位 mm；改图片路径会自动记住）")
+        self.status.set(f"已套用「{label}」叠图位置预设（共 {len(rows)} 行；要换章/二维码直接在上面改对应那项的图）")
 
     def choose_stamp_pdf_dir(self):
         directory = filedialog.askdirectory(parent=self, title="选择包含 PDF 的文件夹")
@@ -833,6 +915,7 @@ class App(tk.Tk):
             row["image"].set(str(Path(path).resolve()))
             self.schedule_stamp_preview()
             self.save_stamp_settings()
+            self._refresh_stamp_preset_role_pickers()
 
     def schedule_stamp_preview(self):
         if not hasattr(self, "stamp_preview_widget"):
