@@ -29,7 +29,7 @@ from .detail_workbook import (
     summary_amount, to_decimal, total_marker_field,
 )
 from .excel_input import read_excel
-from .pdf_export import PdfConverter
+from .pdf_export import PdfConverter, abort_active_converters
 
 AUTO_TEMPLATE = "按文件名自动识别"
 REPORT_NAME = "批量导出核对表.csv"
@@ -810,6 +810,8 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
                 pdf_path = None
                 last_error = ""
                 for _attempt in range(3):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
                     try:
                         candidate = converter.export(xlsx_target, pdf_target)
                     except Exception as exc:
@@ -842,6 +844,8 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
                         break
                 if pdf_path is not None and not last_error:
                     record["pdf"], record["status"] = pdf_path.name, "成功"
+                elif cancel_event is not None and cancel_event.is_set():
+                    record["status"], record["reason"] = "已取消", "任务已取消"
                 else:
                     record["status"] = "PDF失败"
                     record["reason"] = last_error or converter_error or "PDF 生成失败"

@@ -4,7 +4,68 @@ import os
 import re
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
+import threading
+import time
+
+# 当前仍持有 COM 会话的 PdfConverter 实例（供取消超时时中断底层卡死调用）
+ACTIVE_CONVERTERS: list["PdfConverter"] = []
+
+
+def abort_active_converters() -> int:
+    """中断所有仍在运行的 PDF 转换会话（仅清理本程序新拉起的后台进程），返回处理数量。"""
+    converters = list(ACTIVE_CONVERTERS)
+    for converter in converters:
+        try:
+            converter.abort()
+        except Exception:
+            pass
+    return len(converters)
+
+
+def _office_pids() -> set[int]:
+    """当前系统中 WPS 表格(et.exe) / Excel(EXCEL.EXE) 的 PID 集合，用于识别本次新拉起的进程。"""
+    if os.name != "nt":
+        return set()
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.windll.kernel32
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    invalid_handle = ctypes.c_void_p(-1).value
+    if not snapshot or snapshot == invalid_handle:
+        return set()
+    pids: set[int] = set()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() in ("et.exe", "excel.exe"):
+                pids.add(int(entry.th32ProcessID))
+            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return pids
+
+
+def _kill_pids(pids) -> None:
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(int(pid))],
+                           capture_output=True, timeout=10)
+        except Exception:
+            pass
 
 # 官方社保明细 PDF 的表格线为 0.5pt 黑色实线；WPS 导出边框有两种形式：
 # ① hair 边框 → `0 w` 设备最细描边（墨宽约 0.02pt，几乎看不见）；
@@ -142,6 +203,8 @@ class PdfConverter:
         self._application = None
         self._pythoncom = None
         self._initialized = False
+        self._own_pids: set[int] = set()
+        self._aborted = False
 
     def open(self):
         # 模板用官方原版字体 Adobe 宋体 Std L（STSong-Light）；先确保随包内置的字体
@@ -156,6 +219,7 @@ class PdfConverter:
         self._pythoncom = pythoncom
         pythoncom.CoInitialize()
         self._initialized = True
+        before_pids = _office_pids()
         dispatch_errors = []
         application = None
         # 优先 WPS 表格（既有路径）；本机未装 WPS 时回退到已注册的 Microsoft Excel。
@@ -168,20 +232,28 @@ class PdfConverter:
         if application is None:
             self.close()
             raise RuntimeError("PDF 转换需要本机预装并注册 WPS 表格或 Microsoft Excel") from dispatch_errors[-1]
+        self._own_pids = _office_pids() - before_pids
+        self._aborted = False
         self._application = application
         application.Visible = False
         application.DisplayAlerts = False
         application.AskToUpdateLinks = False
+        if self not in ACTIVE_CONVERTERS:
+            ACTIVE_CONVERTERS.append(self)
         return self
 
     def export(self, xlsx_path: Path, pdf_path: Path):
+        if self._aborted:
+            raise RuntimeError("PDF 转换任务已取消")
         if self._application is None:
             self.open()
         xlsx_path, pdf_path = Path(xlsx_path), Path(pdf_path)
         if not xlsx_path.is_file():
             raise FileNotFoundError(f"待转换的 XLSX 不存在：{xlsx_path}")
         pdf_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(prefix="excel_entry_pdf_", dir=pdf_path.parent))
+        # 临时工作目录放在系统临时目录，绝不放进输出目录：避免用户打开输出文件夹时
+        # 资源管理器预览/缩略图/杀毒扫描锁定中间文件而卡住 WPS 底层 COM 调用。
+        temporary = Path(tempfile.mkdtemp(prefix="excel_entry_pdf_"))
         try:
             working_copy = temporary / xlsx_path.name
             temporary_pdf = temporary / "result.pdf"
@@ -216,19 +288,76 @@ class PdfConverter:
             # WPS 可能短暂占用临时文件；清理失败不影响已生成的 PDF
             shutil.rmtree(temporary, ignore_errors=True)
 
-    def close(self):
-        application, self._application = self._application, None
-        if application is not None:
+    def abort(self):
+        """取消超时兜底：强杀本次新拉起的 WPS/Excel 后台进程以打断卡死的 COM 调用。
+
+        若复用的是原本就在运行的驻留 WPS 进程（_own_pids 为空），不误杀该进程，只断开本地引用，
+        交由界面层的取消超时看门狗恢复可操作状态。
+        """
+        self._aborted = True
+        if self in ACTIVE_CONVERTERS:
+            ACTIVE_CONVERTERS.remove(self)
+        _kill_pids(self._own_pids)
+        self._application = None
+
+    def _quit_with_timeout(self, application, timeout: float = 4.0):
+        """在独立守护线程里调 Quit，并驱动消息泵等待；超时则强杀本次新拉起的进程。
+
+        绝不直接在工作线程裸调 Quit()：WPS 的 Quit 一旦卡住会永久阻塞整个批量任务，
+        且导致随后写核对表与恢复界面状态全部无法执行。
+        """
+        def _do_quit():
+            coinit = self._pythoncom
+            try:
+                if coinit is not None:
+                    coinit.CoInitialize()
+            except Exception:
+                pass
             try:
                 application.Quit()
             except Exception:
                 pass
-        if self._initialized and self._pythoncom is not None:
-            try:
-                self._pythoncom.CoUninitialize()
-            except Exception:
-                pass
-            self._initialized = False
+            finally:
+                try:
+                    if coinit is not None:
+                        coinit.CoUninitialize()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_do_quit, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + timeout
+        pythoncom = self._pythoncom
+        while thread.is_alive() and time.monotonic() < deadline:
+            thread.join(0.05)
+            if pythoncom is not None:
+                try:
+                    pythoncom.PumpWaitingMessages()
+                except Exception:
+                    pass
+        if thread.is_alive():
+            _kill_pids(self._own_pids)
+            thread.join(1.0)
+
+    def close(self):
+        application, self._application = self._application, None
+        if self in ACTIVE_CONVERTERS:
+            ACTIVE_CONVERTERS.remove(self)
+        try:
+            if application is not None:
+                # 统一带超时地 Quit：正常时毫秒级退出；若复用的驻留 WPS 因外部引用/隐藏弹窗
+                # 拒绝退出，最多等待 4 秒即放行主流程（只清理本次新拉起的进程，不强杀驻留实例）。
+                self._quit_with_timeout(application)
+        except Exception:
+            pass
+        finally:
+            self._own_pids = set()
+            if self._initialized and self._pythoncom is not None:
+                try:
+                    self._pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+                self._initialized = False
 
     def __enter__(self):
         return self.open()

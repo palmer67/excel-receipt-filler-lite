@@ -585,3 +585,92 @@ def test_export_batch_items_pdf_only_leaves_no_xlsx_in_output(tmp_path, monkeypa
     # 中间 xlsx 放在临时目录且已自动清理
     assert len(seen_xlsx) == 1 and out not in seen_xlsx[0].parents
     assert not seen_xlsx[0].exists()
+
+
+def test_pdf_converter_temp_dir_outside_output(monkeypatch, tmp_path):
+    from excel_entry import pdf_export
+
+    class _FakeDoc:
+        def ExportAsFixedFormat(self, _kind, target):
+            Path(target).write_bytes(b"%PDF-1.4 ok")
+
+        def Close(self, SaveChanges=False):
+            pass
+
+    class _FakeWorkbooks:
+        def Open(self, *args, **kwargs):
+            return _FakeDoc()
+
+    conv = pdf_export.PdfConverter()
+    conv._application = type("_App", (), {"Workbooks": _FakeWorkbooks()})()
+    out_dir = tmp_path / "output"
+    (tmp_path / "source.xlsx").write_bytes(b"fake xlsx")
+    result = conv.export(tmp_path / "source.xlsx", out_dir / "out.pdf")
+    assert result.name == "out.pdf" and result.read_bytes().startswith(b"%PDF")
+    # 输出目录里没有任何临时子文件夹或残留文件
+    assert [p.name for p in out_dir.iterdir()] == ["out.pdf"]
+    conv._application = None
+    conv.close()
+
+
+def test_pdf_converter_quit_timeout_kills_own_processes(monkeypatch):
+    from excel_entry import pdf_export
+
+    release = threading.Event()
+    killed = []
+
+    class _HungApp:
+        def Quit(self):
+            release.wait(30)
+
+    monkeypatch.setattr(pdf_export, "_kill_pids", lambda pids: killed.append(set(pids)))
+    conv = pdf_export.PdfConverter()
+    conv._own_pids = {43210}
+    conv._pythoncom = None
+    start = __import__("time").monotonic()
+    conv._quit_with_timeout(_HungApp(), timeout=0.2)
+    elapsed = __import__("time").monotonic() - start
+    release.set()
+    assert elapsed < 3.0, f"Quit 超时未按预期放行：{elapsed:.2f}s"
+    assert killed == [{43210}]
+
+
+def test_app_job_watchdog_recovers_dead_thread_and_cancel_timeout(monkeypatch):
+    import queue
+    import time as time_module
+    from excel_entry.app import App
+
+    class _Status:
+        def __init__(self):
+            self.value = ""
+
+        def set(self, text):
+            self.value = text
+
+    class _FinishedThread:
+        def is_alive(self):
+            return False
+
+    ended = []
+    fake = type("FakeApp", (), {})()
+    fake.busy = True
+    fake.events = queue.Queue()
+    fake._job_thread = _FinishedThread()
+    fake.status = _Status()
+    fake._end_job = lambda: (ended.append(1), setattr(fake, "busy", False))[1]
+
+    # 线程已退出但结果消息丢失：连续确认 3 次后自动恢复 busy=False
+    for _ in range(2):
+        App._check_job_watchdog(fake)
+    assert fake.busy is True
+    App._check_job_watchdog(fake)
+    assert fake.busy is False and len(ended) == 1
+
+    # 取消后卡死超过 15 秒：触发 abort_active_converters 并强制结束 busy 状态
+    aborted = []
+    monkeypatch.setattr(detail_batch, "abort_active_converters", lambda: aborted.append(1) or 1)
+    fake.busy = True
+    fake._job_thread = type("_Alive", (), {"is_alive": lambda self: True})()
+    fake._cancel_requested_at = time_module.monotonic() - 20.0
+    App._check_job_watchdog(fake)
+    assert aborted == [1] and fake.busy is False and len(ended) == 2

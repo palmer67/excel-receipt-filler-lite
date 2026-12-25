@@ -10,6 +10,7 @@ import hashlib
 import queue
 import shutil
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, ttk
 
@@ -1537,7 +1538,10 @@ class App(tk.Tk):
     def _poll(self):
         try:
             while True:
-                kind, payload = self.events.get_nowait()
+                try:
+                    kind, payload = self.events.get_nowait()
+                except queue.Empty:
+                    break
                 if kind == "status":
                     self.status.set(payload)
                 elif kind == "done":
@@ -1552,16 +1556,52 @@ class App(tk.Tk):
                     self._end_job()
                     self.status.set("操作失败，请检查提示后重试")
                     show_error("操作失败", payload, parent=self)
-        except queue.Empty:
-            pass
-        self.after(100, self._poll)
+            self._check_job_watchdog()
+        except Exception:
+            # 任何单条消息处理异常都不能让 _poll 的 after 链断掉（否则后续 done/error 无人消费，
+            # 界面会永久停在“正在停止当前任务”且取消无效）
+            logging.exception("poll loop failed")
+        finally:
+            self.after(100, self._poll)
+
+    def _check_job_watchdog(self):
+        """看门狗：防止任务线程已退出但界面 busy 不复位，或取消请求卡在底层调用里永远停不下来。"""
+        if not self.busy:
+            self._cancel_requested_at = None
+            self._dead_thread_ticks = 0
+            return
+        # 1) 取消超过 15 秒仍未结束：中断活跃 PDF 转换并强制恢复界面可操作
+        requested_at = getattr(self, "_cancel_requested_at", None)
+        if requested_at is not None and time.monotonic() - requested_at > 15.0:
+            try:
+                detail_batch.abort_active_converters()
+            except Exception:
+                logging.exception("abort active converters failed")
+            self._cancel_requested_at = None
+            self._end_job()
+            self.status.set("取消超时，已强制停止任务等待；已处理完的文件会保留，可继续操作。")
+            return
+        # 2) 工作线程已退出、结果队列也为空，但界面仍是 busy（消息丢失或回调异常中断）：
+        #    连续约 300ms 确认后自动恢复，杜绝假死
+        thread = getattr(self, "_job_thread", None)
+        if thread is not None and not thread.is_alive() and self.events.empty():
+            self._dead_thread_ticks = getattr(self, "_dead_thread_ticks", 0) + 1
+            if self._dead_thread_ticks >= 3:
+                self._dead_thread_ticks = 0
+                self._cancel_requested_at = None
+                self._end_job()
+                self.status.set("后台任务已结束，已恢复可操作状态（请核对输出目录中的文件）。")
+        else:
+            self._dead_thread_ticks = 0
 
     def _end_job(self):
         self.busy = False
         self.progress.stop()
         self.progress.pack_forget()
         self.status_dot.itemconfigure(self._status_dot_id, fill=WEAK, outline=WEAK)
+        self._cancel_requested_at = None
         try:
+            self.cancel_button.set_text("取消任务")
             self.cancel_button.pack_forget()
         except Exception:
             pass
@@ -1572,10 +1612,13 @@ class App(tk.Tk):
             return
         self.busy = True
         self.cancel_event.clear()
+        self._cancel_requested_at = None
+        self._dead_thread_ticks = 0
         self.status_dot.itemconfigure(self._status_dot_id, fill=ACCENT, outline=ACCENT)
         self.progress.pack(side="right")
         self.progress.start()
         try:
+            self.cancel_button.set_text("取消任务")
             self.cancel_button.pack(side="right", padx=(0, 8))
         except Exception:
             pass
@@ -1585,13 +1628,20 @@ class App(tk.Tk):
                 self.events.put(("done", (callback, result)))
             except Exception as exc:
                 self.events.put(("error", str(exc)))
-        threading.Thread(target=worker, daemon=True).start()
+        self._job_thread = threading.Thread(target=worker, daemon=True)
+        self._job_thread.start()
 
     def cancel_job(self):
         if not self.busy:
             return
         self.cancel_event.set()
-        self.status.set("正在停止当前任务，已处理完的记录会保留…")
+        if getattr(self, "_cancel_requested_at", None) is None:
+            self._cancel_requested_at = time.monotonic()
+        try:
+            self.cancel_button.set_text("正在取消…")
+        except Exception:
+            pass
+        self.status.set("正在取消：当前这一份处理完后立即停止剩余任务（长时间未响应将自动恢复）…")
 
     def editable(self):
         if self.busy:
