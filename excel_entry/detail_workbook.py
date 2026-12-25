@@ -201,8 +201,9 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
     # 在续页上整体下移 delta 行。
     next_per_page = int(detail.get("next_rows_per_page") or per_page)
     # 尾页容量（可选，缺省 = 续页每页行数）：尾页还要放合计行、签名与页脚，
-    # 放不下 next_per_page 条（如养老/工伤续页 17 行，但尾页含签名+页脚最多 13 条），
-    # 超出时把多出的条目先单独排一页，避免签名/页脚叠字或溢出到下一页。
+    # 放不下 next_per_page 条（如养老/工伤续页 17 行，但尾页含签名+页脚最多 13 条）。
+    # 续页剩余 tail+1..next 条时：该页照常排满（不输出合计行/签名），再按续页表头格式
+    # 另起一页只放合计行+签名（空数据页）——不再把数据拆散均分到前一页。
     tail_per_page = int(detail.get("tail_rows_per_page") or next_per_page)
     start_row = int(detail["start_row"])
     total_row = int(detail.get("total_row", start_row + per_page))
@@ -250,23 +251,24 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
         position = 0
         while position < len(rows) or not chunks:
             left = len(rows) - position
-            if not chunks:
-                take = per_page                     # 首页
-            elif left <= tail_per_page:
-                take = left                         # 尾页（不超过尾页容量）
-            elif left - next_per_page > 0:
+            first_page = not chunks
+            if first_page:
+                take = min(per_page, left)          # 首页（最多 per_page 条）
+            elif left > next_per_page:
                 take = next_per_page                # 还剩超过一页：续页排满
+            elif left <= tail_per_page:
+                take = left                         # 尾页（数据 + 合计 + 签名同页放得下）
             else:
-                # 尾页放不下 left 条（tail < left <= next）：拆成最少页数并尽量均分
-                pages_needed = 2
-                while True:
-                    base, extra = divmod(left, pages_needed)
-                    if base + (1 if extra else 0) <= next_per_page and base <= tail_per_page:
-                        break
-                    pages_needed += 1
-                take = base + (1 if extra else 0)
-            chunks.append(rows[position:position + take])
-            position += take
+                # tail < left <= next：数据排满当前续页但不写合计/签名，
+                # 合计/签名另起一页（续页表头格式 + 空数据区 + 合计 + 签名）
+                take = left
+            chunk = rows[position:position + take]
+            chunks.append(chunk)
+            position += len(chunk)
+            if (not first_page and position == len(rows)
+                    and tail_per_page < len(chunk) <= next_per_page):
+                chunks.append([])
+                break
         page_count = len(chunks)
         pages = [first_sheet]
         for index in range(1, page_count):

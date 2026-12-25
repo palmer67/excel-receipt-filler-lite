@@ -126,7 +126,17 @@ def test_detail_template_data_fonts_and_official_alignment():
             assert sheet["C4"].font.name == official and sheet["G4"].font.name == official
             assert sheet["I4"].font.name == official and sheet["I5"].font.name == official
             assert sheet["A3"].font.name == official and sheet["E3"].font.name == official
-            assert sheet["F19" if sheet_name == "首页" else "F20"].font.name == official
+            footer_row = 19 if sheet_name == "首页" else 20
+            assert sheet[f"F{footer_row}"].font.name == official
+            # 页码「第N页」「共M页」按官方位置左对齐，用文本格式前导 en/thin space 定位到
+            # x≈327.1 / 404.75（官方 327.25 / 404.75），字体同正文 9pt 常规、无加粗放大
+            assert sheet[f"F{footer_row}"].value == "第1页" and sheet[f"G{footer_row}"].value == "共1页"
+            assert sheet[f"F{footer_row}"].alignment.horizontal == "left"
+            assert sheet[f"G{footer_row}"].alignment.horizontal == "left"
+            assert sheet[f"F{footer_row}"].number_format == '"\u2002"@'
+            assert sheet[f"G{footer_row}"].number_format == ('"\u2002\u2002\u2002\u2002'
+                                                               '\u2002\u2002\u2002\u2002\u2009"@')
+            assert sheet[f"F{footer_row}"].font.sz == 9 and sheet[f"G{footer_row}"].font.sz == 9
             if sheet_name == "首页":
                 assert sheet["F2"].font.name == official
             # 两行表头（费款所属期 / 单位缴费基数）首行留空，复现官方在合并格内偏下的位置
@@ -719,9 +729,10 @@ def test_social_template_header_layout_fonts_and_borders_match_official():
         book.close()
 
 
-def test_social_workbook_next_pages_17_rows_and_tail_capped_at_13(tmp_path):
-    """养老/工伤：首页 14 条、续页满页 17 条；尾页还要放合计+签名+页脚（最多 13 条），
-    29 条拆成 14 + 8 + 7 三页，签名落位不压页脚。"""
+def test_social_workbook_overflow_tail_puts_total_and_signatures_on_new_page(tmp_path):
+    """养老/工伤：首页 14 条、续页满页 17 条，尾页带合计+签名最多 13 条。
+    续页剩 14~17 条时：数据照常排满该页、不写合计/签名，再按续页表头格式另起一页，
+    只放合计行与两行签名（空数据页）。29 条 = 14 + 15(无合计) + 合计签名页。"""
     config, template_path = social_config()
     assert config["detail"]["rows_per_page"] == 14
     assert config["detail"]["next_rows_per_page"] == 17
@@ -730,40 +741,78 @@ def test_social_workbook_next_pages_17_rows_and_tail_capped_at_13(tmp_path):
     summary = detail_workbook.build_detail_workbook(
         social_rows(29), config, template_path, destination, SOCIAL_META)
     assert summary["pages"] == 3 and summary["rows"] == 29
+    assert summary["amount"] == "290.00"
     book = load_workbook(destination)
     assert book.sheetnames == ["第1页", "第2页", "第3页"]
     first, second, last = (book[name] for name in book.sheetnames)
+
+    def has_total(sheet):
+        return any(cell.value == "合计" for row in sheet.iter_rows() for cell in row)
+
+    # 第 1 页：首页 14 条，非尾页不写合计/签名
     assert first["A11"].value == "1" and first["A24"].value == "14"
-    # 续页模板 17 行（11–27）、合计 28、签名 29/30：第 2 页 8 条、第 3 页 7 条
-    assert second["A11"].value == "15" and second["A18"].value == "22"
+    assert not has_total(first)
+    # 第 2 页：续页 15 条（15–29）排满数据区 11–25，非尾页同样不写合计/签名
+    assert second["A11"].value == "15" and second["A25"].value == "29"
     assert second["G11"].number_format == "0.00" and second["H11"].number_format == "#,##0.00"
-    assert last["A11"].value == "23" and last["A17"].value == "29"
-    assert last["B18"].value == "合计"                 # 模板合计行 28 − 10 个空白行 = 18
-    assert last["A19"].value.startswith("缴费单位负责人：")
-    assert last["A20"].value == "缴费单位：合成公司"
+    assert not has_total(second)
+    # 第 3 页：续页表头格式 + 空数据区，只写合计行（模板 28 行上移 17 行→11）与签名（12/13）
+    assert last["A11"].value is None and last["C11"].value is None
+    assert last["B11"].value == "合计"
+    assert float(last["G11"].value) == 290.0 and float(last["H11"].value) == 145.0
+    assert float(last["E11"].value) == 116000.0 and float(last["N11"].value) == 116000.0
+    assert last["E11"].number_format == "0"
+    assert last["A12"].value == "缴费单位负责人：\u2009\u2009合成公司"
+    assert last["J12"].value == "经办人：  合成公司"
+    assert last["A13"].value == "缴费单位：合成公司"
+    # 续页表头（经办机构/社保编码/单位名称/险种类型）保留在合计页上方
+    assert last["K5"].value == SOCIAL_SHIFT + "经办机构(签章)："
+    assert last["A7"].value == "社保编码：\u2009202101062439"
+    assert last["A8"].value == "单位名称：\u2009合成公司"
+    assert "K5:N6" in {str(item) for item in last.merged_cells.ranges}
+    assert last.print_area.split("!")[-1].replace("$", "") == "A1:N13"
     book.close()
 
 
-def test_social_workbook_next_pages_17_rows_and_tail_capped_at_13(tmp_path):
-    """养老/工伤：首页 14 条、续页满页 17 条；尾页还要放合计+签名+页脚（最多 13 条），
-    29 条拆成 14 + 8 + 7 三页，签名落位不压页脚。"""
+def test_social_workbook_pagination_boundaries_with_summary_page(tmp_path):
+    """边界：续页剩 1~13 条时合计与数据同页；剩 14~17 条时数据整页 + 合计另页。
+    27→2 页；28/29/30/31（续页余 14~17）→3 页；32/33（余 1/2）→3 页；44→3 页；45→4 页。"""
     config, template_path = social_config()
-    assert config["detail"]["rows_per_page"] == 14
-    assert config["detail"]["next_rows_per_page"] == 17
-    assert config["detail"]["tail_rows_per_page"] == 13
-    destination = tmp_path / "养老29.xlsx"
-    summary = detail_workbook.build_detail_workbook(
-        social_rows(29), config, template_path, destination, SOCIAL_META)
-    assert summary["pages"] == 3 and summary["rows"] == 29
-    book = load_workbook(destination)
-    assert book.sheetnames == ["第1页", "第2页", "第3页"]
-    first, second, last = (book[name] for name in book.sheetnames)
-    assert first["A11"].value == "1" and first["A24"].value == "14"
-    # 续页模板 17 行（11–27）、合计 28、签名 29/30：第 2 页 8 条、第 3 页 7 条
-    assert second["A11"].value == "15" and second["A18"].value == "22"
-    assert second["G11"].number_format == "0.00" and second["H11"].number_format == "#,##0.00"
-    assert last["A11"].value == "23" and last["A17"].value == "29"
-    assert last["B18"].value == "合计"                 # 模板合计行 28 − 10 个空白行 = 18
-    assert last["A19"].value.startswith("缴费单位负责人：")
-    assert last["A20"].value == "缴费单位：合成公司"
-    book.close()
+    expected_pages = {27: 2, 28: 3, 29: 3, 30: 3, 31: 3, 32: 3, 33: 3, 44: 3, 45: 4}
+    books = {}
+    for count, pages in expected_pages.items():
+        destination = tmp_path / f"养老{count}.xlsx"
+        summary = detail_workbook.build_detail_workbook(
+            social_rows(count), config, template_path, destination, SOCIAL_META)
+        assert summary["pages"] == pages and summary["rows"] == count, count
+        book = load_workbook(destination)
+        books[count] = book
+        sheets = book.worksheets
+        # 首页与中间页都没有合计，末页一定有合计
+        for sheet in sheets[:-1]:
+            assert not any(c.value == "合计" for row in sheet.iter_rows() for c in row), count
+        last = sheets[-1]
+        assert any(c.value == "合计" for row in last.iter_rows() for c in row), count
+
+    # 27：续页尾页 13 条与合计同页（合计在 24 行），不是空合计页
+    b27 = books[27]
+    assert b27["第2页"]["A11"].value == "15" and b27["第2页"]["A23"].value == "27"
+    assert b27["第2页"]["B24"].value == "合计" and b27["第2页"]["A11"].value is not None
+    # 28~31：续页数据页分别 14/15/16/17 条且无合计，末页为空数据合计页
+    for count, rows_on_data_page in ((28, 14), (29, 15), (30, 16), (31, 17)):
+        data_page = books[count]["第2页"]
+        assert data_page["A11"].value == "15"
+        assert data_page[f"A{10 + rows_on_data_page}"].value == str(count)
+        summary_page = books[count]["第3页"]
+        assert summary_page["A11"].value is None and summary_page["B11"].value == "合计"
+    # 32：14 + 17（15..31 整页无合计）+ 尾页 1 条（32）与合计同页（合计上移到 12 行）
+    b32 = books[32]
+    assert b32["第2页"]["A11"].value == "15" and b32["第2页"]["A27"].value == "31"
+    tail32 = b32["第3页"]
+    assert tail32["A11"].value == "32" and tail32["B12"].value == "合计"
+    # 45：14 + 17 + 14（数据整页无合计）+ 空数据合计页
+    b45 = books[45]
+    assert b45["第3页"]["A11"].value == "32" and b45["第3页"]["A24"].value == "45"
+    assert b45["第4页"]["A11"].value is None and b45["第4页"]["B11"].value == "合计"
+    for book in books.values():
+        book.close()

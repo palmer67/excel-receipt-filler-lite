@@ -37,6 +37,11 @@ MONEY_FMT = '0.00"  "'
 # 8pt 列用「2 空格 + 1 hair」≈5.5pt，与官方差 <0.5pt（不占单元格实际值，只影响显示）。
 LEFT_PAD_9 = '" \u200a\u200a"@'
 LEFT_PAD_8 = '"  \u200a"@'
+# 页码单元格（「第N页」「共M页」，左对齐）文本格式前导不可见空格：一个 en space（U+2002，
+# 9pt 约 4.5pt）把「第1页」墨迹左缘放到 x≈327.1（官方 327.25）；8 个 en + 1 个 thin
+# （U+2009，约 1.8pt）把「共1页」左缘放到 x≈404.75（与官方一致）。
+FOOTER_PAGE_FMT = '"\u2002"@'
+FOOTER_TOTAL_FMT = '"\u2002\u2002\u2002\u2002\u2002\u2002\u2002\u2002\u2009"@'
 # 每页数据行数：首页 12 条、续页 13 条（续页模板在数据区多 1 行，合计行/页码等随之下移）
 ROWS_FIRST = 12
 ROWS_NEXT = 13
@@ -173,8 +178,15 @@ def build_total_row(ws, r=18):
 
 def build_footer_rows(ws, r=19):
     # 页码行 r、打印人行 r+1、打印日期行 r+2（续页多一行数据，整块下移 1 行）
-    style(ws, f"F{r}", "第1页", size=9, align="center", border=False)
-    style(ws, f"G{r}", "共1页", size=9, align="right", border=False)
+    # 页码「第N页」「共M页」字体与正文一致（Adobe 宋体 Std L 9pt 常规，无粗体/放大）。
+    # 位置按官方 YD PDF 实测：官方左组墨迹 x=327.25pt、右组 x=404.75pt，两组间距 56.42pt。
+    # 原来 F 居中（331.9）、G 右对齐（406.8），比官方右偏 4.7/2.1pt、间距窄 2.8pt。
+    # 改两格左对齐，用文本格式前导不可见空格定位（9pt 时 en space U+2002≈4.5pt、
+    # thin U+2009≈1.8pt）：F 前 1 en → 327.08，G 前 8 en + 1 thin → 404.75（与官方同点），
+    # 两组间距 56.25（官方 56.42），实测左右边界与官方差 ≤0.2pt。不要改成实际空格：
+    # WPS 导出时会裁掉单元格值末尾/开头的普通空格。
+    style(ws, f"F{r}", "第1页", size=9, align="left", numfmt=FOOTER_PAGE_FMT, border=False)
+    style(ws, f"G{r}", "共1页", size=9, align="left", numfmt=FOOTER_TOTAL_FMT, border=False)
     style(ws, f"B{r + 1}", "打印人:", size=9, align="left", border=False)
     # 打印日期标签是模板静态文字（超出部分借空的 J 列显示）；
     # 日期值由引擎写进 K{r+2}（字段坐标见模板 JSON），避免标签被相邻非空单元格截断。
