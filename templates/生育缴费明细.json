@@ -32,6 +32,7 @@
   },
   "detail": {
     "rows_per_page": 12,
+    "next_rows_per_page": 13,
     "start_row": 6,
     "total_row": 18,
     "total_marker_field": "序号",

@@ -26,7 +26,20 @@ FONT = "Adobe 宋体 Std L"
 FONT_DATA = "Adobe 宋体 Std L"
 # 金额列右对齐时 WPS 几乎贴住右边框（约 0.8pt），官方原版留白 5pt；自定义数字格式
 # 末尾加两个引号空格（每个约 2pt）把数字向左推 4pt，落点约 4.8pt，与官方一致。
-MONEY_FMT = '#,##0.00"  "'
+# 官方金额一律不带千分位（1500.20 而不是 1,500.20），所以格式用 0.00 而非 #,##0.00。
+MONEY_FMT = '0.00"  "'
+# 数据区左对齐列的左边距：官方文字离左边框约 5.2~5.9pt，WPS 左对齐默认只留 1.5~2.7pt。
+# Excel 的 indent 在 WPS 里 1 级约 13.5pt 太宽，改在数字格式的文本占位 @ 前加引号空格
+# （引号里的空格在 WPS 里不进单元格值、只影响显示）：9pt 列 1 个空格约 +2pt（留白 4.5pt），
+# 8pt 列 2 个空格约 +3.7pt（留白 5.2pt，官方 5.6pt）。
+# 实测 WPS 里 9pt 一个引号空格约 +2.0pt、一个 hair space（U+200A）约 +0.5pt：
+# 官方左边距 9pt 列 5.7~5.9pt、8pt 列 5.5pt，故 9pt 列用「1 空格 + 2 hair」≈5.5pt，
+# 8pt 列用「2 空格 + 1 hair」≈5.5pt，与官方差 <0.5pt（不占单元格实际值，只影响显示）。
+LEFT_PAD_9 = '" \u200a\u200a"@'
+LEFT_PAD_8 = '"  \u200a"@'
+# 每页数据行数：首页 12 条、续页 13 条（续页模板在数据区多 1 行，合计行/页码等随之下移）
+ROWS_FIRST = 12
+ROWS_NEXT = 13
 
 # 校准后的版式参数（由 WPS 打印预览实测对版得出，勿随意改动）
 DEFAULTS = {
@@ -125,22 +138,23 @@ def build_header(ws):
     style(ws, "J5", "个人实缴金额", align="center")
 
 
-def build_data_rows(ws, first_row=6, count=12):
+def build_data_rows(ws, first_row=6, count=ROWS_FIRST):
     for r in range(first_row, first_row + count):
         for col in COLS:
             # 按官方原版：「证件号码」「账目年月」两列数据顶端对齐（文字贴单元格
             # 上沿；官方实测距上边 2.2 / 3.0pt，其余列居中留白 7.7pt），
-            # 其余列垂直居中；字体统一用 STSong 复现官方的数字宽度。
+            # 其余列垂直居中；字体统一用官方原版 Adobe 宋体 Std L。
+            # 左对齐列（B–G）用文本格式前导空格补左边距（见 LEFT_PAD_9 / LEFT_PAD_8）。
             vertical = "top" if col in "CG" else "center"
             if col == "A":
                 style(ws, f"{col}{r}", None, size=9, align="center",
                       valign=vertical, font_name=FONT_DATA)
             elif col in "BCDE":
                 style(ws, f"{col}{r}", None, size=9, align="left",
-                      valign=vertical, font_name=FONT_DATA)
+                      valign=vertical, numfmt=LEFT_PAD_9, font_name=FONT_DATA)
             elif col in "FG":
                 style(ws, f"{col}{r}", None, size=8, align="left",
-                      valign=vertical, font_name=FONT_DATA)
+                      valign=vertical, numfmt=LEFT_PAD_8, font_name=FONT_DATA)
             else:
                 style(ws, f"{col}{r}", None, size=8, align="right",
                       valign=vertical, numfmt=MONEY_FMT, font_name=FONT_DATA)
@@ -149,7 +163,7 @@ def build_data_rows(ws, first_row=6, count=12):
 def build_total_row(ws, r=18):
     merged(ws, f"A{r}:C{r}")
     style(ws, f"A{r}", "合计：", size=9, align="center", border=False, font_name=FONT_DATA)
-    style(ws, f"D{r}", None, size=9, align="left", font_name=FONT_DATA)
+    style(ws, f"D{r}", None, size=9, align="left", numfmt=LEFT_PAD_9, font_name=FONT_DATA)
     merged(ws, f"E{r}:H{r}")
     style(ws, f"E{r}", None, size=9, border=False)
     for col in "IJKL":
@@ -157,25 +171,30 @@ def build_total_row(ws, r=18):
               font_name=FONT_DATA)
 
 
-def build_footer_rows(ws):
-    style(ws, "F19", "第1页", size=9, align="center", border=False)
-    style(ws, "G19", "共1页", size=9, align="right", border=False)
-    style(ws, "B20", "打印人:", size=9, align="left", border=False)
-    # 打印日期标签是模板静态文字（I21 超出部分借空的 J21 显示）；
-    # 日期值由引擎写进 K21（字段坐标见模板 JSON），避免标签被相邻非空单元格截断。
-    style(ws, "I21", "打印日期:", size=9, align="left", border=False, indent=3)
-    style(ws, "J21", None, size=9, align="left", border=False)
-    style(ws, "K21", None, size=9, align="left", border=False)
+def build_footer_rows(ws, r=19):
+    # 页码行 r、打印人行 r+1、打印日期行 r+2（续页多一行数据，整块下移 1 行）
+    style(ws, f"F{r}", "第1页", size=9, align="center", border=False)
+    style(ws, f"G{r}", "共1页", size=9, align="right", border=False)
+    style(ws, f"B{r + 1}", "打印人:", size=9, align="left", border=False)
+    # 打印日期标签是模板静态文字（超出部分借空的 J 列显示）；
+    # 日期值由引擎写进 K{r+2}（字段坐标见模板 JSON），避免标签被相邻非空单元格截断。
+    style(ws, f"I{r + 2}", "打印日期:", size=9, align="left", border=False, indent=3)
+    style(ws, f"J{r + 2}", None, size=9, align="left", border=False)
+    style(ws, f"K{r + 2}", None, size=9, align="left", border=False)
 
 
 def build_sheet(ws, first: bool, params):
     set_columns(ws, params)
+    count = ROWS_FIRST if first else ROWS_NEXT
+    total_row = 6 + count
+    footer_row = total_row + 1
+    last_row = footer_row + 2
     prelude = params["first_heights"] if first else params["next_heights"]
     heights = {int(k): float(v) for k, v in prelude.items()}
     heights.update({4: 20.25, 5: 19.5})
-    for r in range(6, 18):
+    for r in range(6, total_row + 1):
         heights[r] = 21.0
-    heights.update({18: 21.0, 19: 37.5, 20: 26.25, 21: 133.5})
+    heights.update({footer_row: 37.5, footer_row + 1: 26.25, footer_row + 2: 133.5})
     for r, h in heights.items():
         ws.row_dimensions[r].height = h
 
@@ -192,10 +211,10 @@ def build_sheet(ws, first: bool, params):
     style(ws, "E3", "单位名称：", size=9, align="left", border=False, indent=1)
 
     build_header(ws)
-    build_data_rows(ws, 6, 12)
-    build_total_row(ws, 18)
-    build_footer_rows(ws)
-    setup_page(ws, 21, params)
+    build_data_rows(ws, 6, count)
+    build_total_row(ws, total_row)
+    build_footer_rows(ws, footer_row)
+    setup_page(ws, last_row, params)
 
 
 def build_template(destination: Path, params=None) -> Path:

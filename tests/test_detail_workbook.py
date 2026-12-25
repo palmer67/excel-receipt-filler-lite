@@ -109,22 +109,30 @@ def test_detail_template_data_fonts_and_official_alignment():
             # 字号保持原样：序号/中文列 9pt，费款所属期/账目年月/金额列 8pt
             assert sheet["A6"].font.sz == 9 and sheet["B6"].font.sz == 9 and sheet["C6"].font.sz == 9
             assert sheet["F6"].font.sz == 8 and sheet["G6"].font.sz == 8 and sheet["I6"].font.sz == 8
+            # 续页 13 行数据（首页 12 行）：续页模板的合计行/页码行比首页下移 1 行
+            total_row = 18 if sheet_name == "首页" else 19
             # 合计行数据字体同数据区（合计文字与金额数字收窄，与官方一致）
-            assert sheet["A18"].font.name == "Adobe 宋体 Std L" and sheet["D18"].font.name == "Adobe 宋体 Std L"
-            assert all(sheet[f"{col}18"].font.name == "Adobe 宋体 Std L" for col in "IJKL")
-            # 金额列数字格式尾部带两个空格占位，右对齐时与右边框留约 4.8pt（官方 5pt）
-            assert sheet["H6"].number_format == '#,##0.00"  "' and sheet["I6"].number_format == '#,##0.00"  "'
-            assert sheet["I18"].number_format == '#,##0.00"  "' and sheet["L18"].number_format == '#,##0.00"  "'
+            assert sheet[f"A{total_row}"].font.name == "Adobe 宋体 Std L" and sheet[f"D{total_row}"].font.name == "Adobe 宋体 Std L"
+            assert all(sheet[f"{col}{total_row}"].font.name == "Adobe 宋体 Std L" for col in "IJKL")
+            # 金额列数字格式：去千分位（0.00 而非 #,##0.00）+ 尾部两个空格留白（右对齐距右边框约 4.8pt）
+            assert sheet["H6"].number_format == '0.00"  "' and sheet["I6"].number_format == '0.00"  "'
+            assert sheet[f"I{total_row}"].number_format == '0.00"  "' and sheet[f"L{total_row}"].number_format == '0.00"  "'
+            # 左对齐列用文本格式的前导空格 + hair space 补左边距（9pt 列 1 空格 2 hair、8pt 列 2 空格 1 hair，
+            # 约 5.5~5.9pt 与官方一致），值本身不带空格
+            assert sheet["B6"].number_format == '" \u200a\u200a"@' and sheet["C6"].number_format == '" \u200a\u200a"@'
+            assert sheet["F6"].number_format == '"  \u200a"@' and sheet["G6"].number_format == '"  \u200a"@'
             # 表头与页眉同样用官方原版字体（STSong-Light → Adobe 宋体 Std L）
             official = "Adobe 宋体 Std L"
             assert sheet["C4"].font.name == official and sheet["G4"].font.name == official
             assert sheet["I4"].font.name == official and sheet["I5"].font.name == official
             assert sheet["A3"].font.name == official and sheet["E3"].font.name == official
-            assert sheet["F19"].font.name == official
+            assert sheet["F19" if sheet_name == "首页" else "F20"].font.name == official
             if sheet_name == "首页":
                 assert sheet["F2"].font.name == official
             # 两行表头（费款所属期 / 单位缴费基数）首行留空，复现官方在合并格内偏下的位置
             assert sheet["F4"].value.startswith("\n费款所属") and sheet["H4"].value.startswith("\n单位缴费基")
+        # 分页：首页 12 条、续页每页 13 条
+        assert config["detail"]["rows_per_page"] == 12 and config["detail"]["next_rows_per_page"] == 13
         # 官方医保 / 生育明细纸型为 750×595pt（264.6×210mm），会裁掉 A4 左右多出的边距
         assert config["pdf_page"] == {"width_pt": 750, "height_pt": 595}
         book.close()
@@ -192,23 +200,26 @@ def test_build_detail_workbook_paginates_totals_and_page_numbers(tmp_path):
     assert first["C6"].value == "35050019900101001X"
     # 官方原版字体 Adobe 宋体 Std L 9pt 整号放下（usable 82）
     assert first["C6"].font.name == "Adobe 宋体 Std L" and first["C6"].font.sz == 9.0
-    assert second["B6"].value == "测试13" and second["F18"].value == "第2页"
-    assert last["B6"].value == "测试25" and last["B10"].value == "测试29"
-    assert last["A11"].value == "合计：" and last["D11"].value == "职工在职"
-    assert float(last["I11"].value) == 642.93
-    assert float(last["K11"].value) == 642.93
-    assert last["F12"].value == "第3页" and last["G12"].value == "共3页"
-    assert last["I14"].value == "打印日期:"
-    assert last["K14"].value == "2026年05月05日"  # 打印日期值随删行上移到 K14
+    # 29 条按 首页 12 + 续页 13 + 续页 4（尾页）分页：第 2 页 13 条（测试13~测试25），页码行在 19
+    assert second["B6"].value == "测试13" and second["A18"].value == "25"
+    assert second["F19"].value == "第2页" and second["G19"].value == "共3页"
+    # 尾页 4 条：删除 9 个空白数据行后合计行落第 10 行、页码第 11 行、打印日期第 13 行
+    assert last["B6"].value == "测试26" and last["B9"].value == "测试29"
+    assert last["A10"].value == "合计：" and last["D10"].value == "职工在职"
+    assert float(last["I10"].value) == 642.93
+    assert float(last["K10"].value) == 642.93
+    assert last["F11"].value == "第3页" and last["G11"].value == "共3页"
+    assert last["I13"].value == "打印日期:"
+    assert last["K13"].value == "2026年05月05日"  # 打印日期值随删行上移到 K13
     assert "99999" not in {str(cell.value) for ws in book.worksheets for row in ws.iter_rows()
                            for cell in row if cell.value is not None}
     for ws in book.worksheets:
         assert not (ws.oddFooter.right.text or "").strip()
         assert ws._images == []
     assert first.print_area.split("!")[-1].replace("$", "") == "A1:L20"
-    assert last.print_area.split("!")[-1].replace("$", "") == "A1:L14"
+    assert last.print_area.split("!")[-1].replace("$", "") == "A1:L13"
     merged_last = {str(item) for item in last.merged_cells.ranges}
-    assert "A11:C11" in merged_last and "E11:H11" in merged_last
+    assert "A10:C10" in merged_last and "E10:H10" in merged_last
     book.close()
 
 
@@ -535,10 +546,10 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert first["A2"].value == "2026年05月至2026年05月社会保险缴费明细表"
     assert first["A3"].value == "文件检验码：ABC123"
     # 公共字段：首页与续页同一坐标
-    assert first["A7"].value == "社保编码：202101062439"
-    assert first["K7"].value == SOCIAL_SHIFT + "经办日期：2026年06月03日"
-    assert first["A8"].value == "单位名称：合成公司"
-    assert first["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
+    assert first["A7"].value == "社保编码：\u2009202101062439"
+    assert first["K7"].value == SOCIAL_SHIFT + "经办日期：\u20092026年06月03日"
+    assert first["A8"].value == "单位名称：\u2009合成公司"
+    assert first["K8"].value == SOCIAL_SHIFT + "险种类型：\u2009企业养老[√]工伤保险[ ]"
     # 中间页删除合计行与两行签名（trailing_rows=2）
     assert first["A11"].value == "1" and first["A24"].value == "14"
     assert not any(cell.value and ("或访问" in str(cell.value) or "zwfw.rst.fujian.gov.cn" in str(cell.value))
@@ -554,8 +565,8 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert last["A2"].value is None and last["A3"].value is None
     assert last["K5"].value == SOCIAL_SHIFT + "经办机构(签章)："
     assert "K5:N6" in {str(item) for item in last.merged_cells.ranges}
-    assert last["A8"].value == "单位名称：合成公司"
-    assert last["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
+    assert last["A8"].value == "单位名称：\u2009合成公司"
+    assert last["K8"].value == SOCIAL_SHIFT + "险种类型：\u2009企业养老[√]工伤保险[ ]"
     assert last["A11"].value == "15" and last["C11"].value == "测试15"
     assert last["A20"].value == "24"
     # 未用 4 行明细删除后：合计行 25→21，签名 26/27→22/23
@@ -565,13 +576,18 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     # 合计行的本期正常缴费基数同样按两位小数显示（不再把 96000 显示成整数）
     assert last["E21"].number_format == "0.00" and float(last["E21"].value) == 96000.0
     # 尾页字段：meta_aliases 把「单位名称」复制到三个签名格
-    assert last["A22"].value == "缴费单位负责人：合成公司"
-    assert last["J22"].value == "经办人：合成公司"
+    assert last["A22"].value == "缴费单位负责人：\u2009\u2009合成公司"
+    assert last["J22"].value == "经办人：  合成公司"
     assert last["A23"].value == "缴费单位：合成公司"
     assert last.print_area.split("!")[-1].replace("$", "") == "A1:N23"
-    # 页脚：页码由工作表页脚自动生成
-    for ws in (first, last):
-        assert "&P" in (ws.oddFooter.center.text or "") and "&N" in (ws.oddFooter.center.text or "")
+    # 页脚：页码由工作表页脚自动生成；只有页码数字用 Arial 粗体、汉字常规（原始 XML 里带字体切换码）
+    import zipfile
+    with zipfile.ZipFile(destination) as archive:
+        sheet_xml = "".join(archive.read(name).decode("utf-8") for name in archive.namelist()
+                            if name.startswith("xl/worksheets/sheet"))
+    assert "&amp;P" in sheet_xml and "&amp;N" in sheet_xml
+    assert 'Arial,Bold"&amp;P' in sheet_xml and 'Arial,Bold"&amp;N' in sheet_xml
+    assert '宋体,Regular"' in sheet_xml
     book.close()
 
 
@@ -585,10 +601,10 @@ def test_social_workbook_single_page_keeps_total_and_signatures(tmp_path):
     book = load_workbook(destination)
     sheet = book["第1页"]
     assert sheet["A2"].value == "2026年05月至2026年05月社会保险缴费明细表"
-    assert sheet["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[ ]工伤保险[√]"
+    assert sheet["K8"].value == SOCIAL_SHIFT + "险种类型：\u2009企业养老[ ]工伤保险[√]"
     assert sheet["A11"].value == "1" and sheet["A15"].value == "5"
     assert sheet["B16"].value == "合计" and float(sheet["G16"].value) == 50.0
-    assert sheet["A17"].value == "缴费单位负责人：合成公司"
+    assert sheet["A17"].value == "缴费单位负责人：\u2009\u2009合成公司"
     assert sheet["A18"].value == "缴费单位：合成公司"
     assert sheet.print_area.split("!")[-1].replace("$", "") == "A1:N18"
     book.close()
@@ -607,8 +623,8 @@ def test_social_workbook_empty_first_fields_when_meta_blank(tmp_path):
     code = first["A3"].value
     assert re.fullmatch(r"文件检验码：[0-9A-F]{32}", code)
     assert code.split("：", 1)[1][12] == "4" and code.split("：", 1)[1][16] in "89AB"
-    assert first["K8"].value == SOCIAL_SHIFT + "险种类型：企业养老[√]工伤保险[ ]"
-    assert first["A8"].value == "单位名称：合成公司"
+    assert first["K8"].value == SOCIAL_SHIFT + "险种类型：\u2009企业养老[√]工伤保险[ ]"
+    assert first["A8"].value == "单位名称：\u2009合成公司"
     book.close()
 
 
@@ -695,3 +711,53 @@ def test_social_template_header_layout_fonts_and_borders_match_official():
             assert sheet["E11"].number_format == "0.00"
             assert sheet["E25"].number_format == "0.00"
         book.close()
+
+
+def test_social_workbook_next_pages_17_rows_and_tail_capped_at_13(tmp_path):
+    """养老/工伤：首页 14 条、续页满页 17 条；尾页还要放合计+签名+页脚（最多 13 条），
+    29 条拆成 14 + 8 + 7 三页，签名落位不压页脚。"""
+    config, template_path = social_config()
+    assert config["detail"]["rows_per_page"] == 14
+    assert config["detail"]["next_rows_per_page"] == 17
+    assert config["detail"]["tail_rows_per_page"] == 13
+    destination = tmp_path / "养老29.xlsx"
+    summary = detail_workbook.build_detail_workbook(
+        social_rows(29), config, template_path, destination, SOCIAL_META)
+    assert summary["pages"] == 3 and summary["rows"] == 29
+    book = load_workbook(destination)
+    assert book.sheetnames == ["第1页", "第2页", "第3页"]
+    first, second, last = (book[name] for name in book.sheetnames)
+    assert first["A11"].value == "1" and first["A24"].value == "14"
+    # 续页模板 17 行（11–27）、合计 28、签名 29/30：第 2 页 8 条、第 3 页 7 条
+    assert second["A11"].value == "15" and second["A18"].value == "22"
+    assert second["G11"].number_format == "0.00" and second["H11"].number_format == "#,##0.00"
+    assert last["A11"].value == "23" and last["A17"].value == "29"
+    assert last["B18"].value == "合计"                 # 模板合计行 28 − 10 个空白行 = 18
+    assert last["A19"].value.startswith("缴费单位负责人：")
+    assert last["A20"].value == "缴费单位：合成公司"
+    book.close()
+
+
+def test_social_workbook_next_pages_17_rows_and_tail_capped_at_13(tmp_path):
+    """养老/工伤：首页 14 条、续页满页 17 条；尾页还要放合计+签名+页脚（最多 13 条），
+    29 条拆成 14 + 8 + 7 三页，签名落位不压页脚。"""
+    config, template_path = social_config()
+    assert config["detail"]["rows_per_page"] == 14
+    assert config["detail"]["next_rows_per_page"] == 17
+    assert config["detail"]["tail_rows_per_page"] == 13
+    destination = tmp_path / "养老29.xlsx"
+    summary = detail_workbook.build_detail_workbook(
+        social_rows(29), config, template_path, destination, SOCIAL_META)
+    assert summary["pages"] == 3 and summary["rows"] == 29
+    book = load_workbook(destination)
+    assert book.sheetnames == ["第1页", "第2页", "第3页"]
+    first, second, last = (book[name] for name in book.sheetnames)
+    assert first["A11"].value == "1" and first["A24"].value == "14"
+    # 续页模板 17 行（11–27）、合计 28、签名 29/30：第 2 页 8 条、第 3 页 7 条
+    assert second["A11"].value == "15" and second["A18"].value == "22"
+    assert second["G11"].number_format == "0.00" and second["H11"].number_format == "#,##0.00"
+    assert last["A11"].value == "23" and last["A17"].value == "29"
+    assert last["B18"].value == "合计"                 # 模板合计行 28 − 10 个空白行 = 18
+    assert last["A19"].value.startswith("缴费单位负责人：")
+    assert last["A20"].value == "缴费单位：合成公司"
+    book.close()

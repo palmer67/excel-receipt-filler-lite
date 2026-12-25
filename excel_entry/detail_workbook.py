@@ -193,6 +193,14 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
         if key not in detail:
             raise ValueError(f"明细表模板缺少 detail.{key}")
     per_page = int(detail["rows_per_page"])
+    # 续页每页行数可与首页不同（如医保/生育 首页 12、续页 13；养老/工伤 首页 14、续页 17）。
+    # 续页模板在数据区多出 delta 行，合计行、页码、尾页字段等（行号 >= total_row 的配置）
+    # 在续页上整体下移 delta 行。
+    next_per_page = int(detail.get("next_rows_per_page") or per_page)
+    # 尾页容量（可选，缺省 = 续页每页行数）：尾页还要放合计行、签名与页脚，
+    # 放不下 next_per_page 条（如养老/工伤续页 17 行，但尾页含签名+页脚最多 13 条），
+    # 超出时把多出的条目先单独排一页，避免签名/页脚叠字或溢出到下一页。
+    tail_per_page = int(detail.get("tail_rows_per_page") or next_per_page)
     start_row = int(detail["start_row"])
     total_row = int(detail.get("total_row", start_row + per_page))
     columns = detail["columns"]
@@ -235,7 +243,27 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
         if next_sheet is not None:
             bounds[next_name] = _print_bounds(next_sheet)
 
-        chunks = [rows[i:i + per_page] for i in range(0, len(rows), per_page)] or [[]]
+        chunks = []
+        position = 0
+        while position < len(rows) or not chunks:
+            left = len(rows) - position
+            if not chunks:
+                take = per_page                     # 首页
+            elif left <= tail_per_page:
+                take = left                         # 尾页（不超过尾页容量）
+            elif left - next_per_page > 0:
+                take = next_per_page                # 还剩超过一页：续页排满
+            else:
+                # 尾页放不下 left 条（tail < left <= next）：拆成最少页数并尽量均分
+                pages_needed = 2
+                while True:
+                    base, extra = divmod(left, pages_needed)
+                    if base + (1 if extra else 0) <= next_per_page and base <= tail_per_page:
+                        break
+                    pages_needed += 1
+                take = base + (1 if extra else 0)
+            chunks.append(rows[position:position + take])
+            position += take
         page_count = len(chunks)
         pages = [first_sheet]
         for index in range(1, page_count):
@@ -250,28 +278,32 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
         first_record = rows[0] if rows else {}
 
         def fill_sheet(ws, page_index, chunk, is_last):
-            unused = per_page - len(chunk) if is_last else 0
-            removed = 1 + trailing_rows
-            if is_last:
-                cut_row = start_row + len(chunk)
-                if unused:
-                    _delete_rows(ws, cut_row, unused)
-                shift = unused
-            else:
-                _delete_rows(ws, total_row, removed)
-                cut_row = total_row + removed
-                shift = removed
+            capacity = per_page if page_index == 0 else next_per_page
+            delta = capacity - per_page if page_index > 0 else 0
+            page_total_row = total_row + delta
+            total_shift = 0
+            # 本页没填满的空白数据行直接删掉（尾页，或尾页放不下时拆出的前一页）：
+            # 数据区末尾删 unused 行；非尾页再删合计行及其随行。二者之后的行号统一上移。
+            unused = capacity - len(chunk)
+            if unused > 0:
+                _delete_rows(ws, start_row + len(chunk), unused)
+                total_shift += unused
+            if not is_last:
+                _delete_rows(ws, page_total_row - total_shift, 1 + trailing_rows)
+                total_shift += 1 + trailing_rows
 
             def translate(row: int) -> int:
-                if is_last:
-                    return row - shift if unused and row >= cut_row else row
-                return row - shift if row >= cut_row else row
+                return row - total_shift if row >= page_total_row else row
+
+            def template_row(row: int) -> int:
+                """配置坐标（按首页模板行号）换算到当前页模板：续页合计行及以下 +delta。"""
+                return row + delta if delta and row >= total_row else row
 
             def place_field(field, region):
                 col1, row1, _, _ = range_boundaries(region)
                 value = meta_values.get(field, "")
                 text = "" if value is None else str(value)
-                cell = ws.cell(translate(row1), col1)
+                cell = ws.cell(translate(template_row(row1)), col1)
                 prefix, suffix = prefixes.get(field, ""), suffixes.get(field, "")
                 cell.value = (prefix + text + suffix) if (prefix or suffix or text) else None
 
@@ -305,7 +337,7 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
                     cell.alignment = alignment
 
             if is_last:
-                total_row_now = translate(total_row)
+                total_row_now = translate(page_total_row)
                 if total_text_column and total_text_field:
                     text = str(first_record.get(total_text_field, "") or "").strip()
                     ws[f"{total_text_column}{total_row_now}"] = text or None
@@ -315,13 +347,13 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
 
             if page_no_cell:
                 col, row = coordinate_from_string(page_no_cell)
-                ws.cell(translate(int(row)), column_index_from_string(col)).value = f"第{page_index + 1}页"
+                ws.cell(translate(template_row(int(row))), column_index_from_string(col)).value = f"第{page_index + 1}页"
             if page_total_cell:
                 col, row = coordinate_from_string(page_total_cell)
-                ws.cell(translate(int(row)), column_index_from_string(col)).value = f"共{page_count}页"
+                ws.cell(translate(template_row(int(row))), column_index_from_string(col)).value = f"共{page_count}页"
 
             c1, r1, c2, r2 = bounds[first_name if page_index == 0 else next_name]
-            ws.print_area = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{max(r1, r2 - shift)}"
+            ws.print_area = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{max(r1, r2 - total_shift)}"
 
         for index, (ws, chunk) in enumerate(zip(pages, chunks)):
             fill_sheet(ws, index, chunk, index == page_count - 1)

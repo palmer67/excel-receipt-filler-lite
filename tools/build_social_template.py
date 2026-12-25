@@ -35,10 +35,16 @@ CODE_FONT_SIZE = 9.8
 RIGHT_LABEL_SHIFT = "\u2002\u2009"
 
 DETAIL_START = 11
-ROWS_PER_PAGE = 14
-TOTAL_ROW = DETAIL_START + ROWS_PER_PAGE          # 25 合计行
-SIGN_ROWS = (TOTAL_ROW + 1, TOTAL_ROW + 2)        # 26 负责人 / 27 缴费单位
-LAST_ROW = SIGN_ROWS[1]
+ROWS_FIRST = 14   # 首页 14 条数据
+ROWS_NEXT = 17    # 续页每页 17 条数据（续页多 3 行，合计行与签名行随之下移 3 行）
+
+
+def page_layout(first: bool):
+    """返回 (数据行数, 合计行号, 签名行号元组, 末行号)。"""
+    rows = ROWS_FIRST if first else ROWS_NEXT
+    total_row = DETAIL_START + rows
+    sign_rows = (total_row + 1, total_row + 2)
+    return rows, total_row, sign_rows, sign_rows[1]
 
 # 与 WPS 实测一致：1 列宽单位 ≈ 5.52pt
 DEFAULTS = {
@@ -62,10 +68,11 @@ DEFAULTS = {
         1: 50.25, 2: 17.25, 3: 13.0, 4: 12.2, 5: 13.0, 6: 8.4, 7: 20.0, 8: 28.65,
         9: 20.25, 10: 17.25, 25: 16.5, 26: 36.75, 27: 29.25,
     },
-    # 续页：没有标题 / 检验码，经办机构等三行上移（行号与首页相同，行 1 高 37.5 + 4 行 0.75）
+    # 续页：没有标题 / 检验码，经办机构等三行上移（行 1 高 37.5 + 4 行 0.75）；
+    # 续页 17 行数据（11–27），合计行 28、签名行 29/30，尾部行高与首页相同
     "next_heights": {
         1: 37.5, 2: 0.75, 3: 0.75, 4: 0.75, 5: 0.75, 6: 17.25, 7: 18.0, 8: 29.25,
-        9: 20.25, 10: 17.25, 25: 16.5, 26: 36.75, 27: 29.25,
+        9: 20.25, 10: 17.25, 28: 16.5, 29: 36.75, 30: 29.25,
     },
 }
 
@@ -81,9 +88,10 @@ HEADER_CELLS = (
 SUB_HEADER = (("G10", "单位"), ("H10", "个人"))
 
 # 明细 / 合计行数字格式：列 → number_format（None 表示文本居中）
+# 「缴费金额 → 单位」列 G 按同事要求去掉千分位（1500.20 而不是 1,500.20），其余金额列不变
 COLUMN_FORMATS = {
     "A": None, "B": None, "C": None, "D": "0", "E": "0.00", "F": None,
-    "G": "#,##0.00", "H": "#,##0.00", "I": "0", "J": "#,##0.00",
+    "G": "0.00", "H": "#,##0.00", "I": "0", "J": "#,##0.00",
     "K": "0", "L": "#,##0.00", "M": "0", "N": "#,##0.00",
 }
 
@@ -128,7 +136,13 @@ def merged(ws, region, border=True):
     return ws[region.split(":")[0]]
 
 
-def setup_page(ws, params):
+# 页脚页码：汉字用宋体常规、只有页码数字用 Arial 粗体（官方原版数字是粗黑无衬线、汉字常规）
+# ——在页脚文本里用字体切换格式码 &"字体,样式" 包住 &P/&N，WPS 导出 PDF 时数字为 Arial Bold。
+FOOTER_TEXT = ('第  &"Arial,Bold"&P&"宋体,Regular"  页  共  '
+               '&"Arial,Bold"&N&"宋体,Regular"  页')
+
+
+def setup_page(ws, params, last_row):
     ws.sheet_view.showGridLines = False
     ws.page_setup.paperSize = 9
     ws.page_setup.orientation = "landscape"
@@ -139,9 +153,9 @@ def setup_page(ws, params):
         right=params["right_margin_pt"] / 72.0,
         top=0.0, bottom=0.0, header=0.0, footer=params["footer_margin_in"],
     )
-    ws.print_area = f"A1:N{LAST_ROW}"
+    ws.print_area = f"A1:N{last_row}"
     # 页码放工作表页脚：删行/分页不影响，WPS/Excel 自动按实际页数输出
-    ws.oddFooter.center.text = "第  &P  页  共  &N  页"
+    ws.oddFooter.center.text = FOOTER_TEXT
     ws.oddFooter.center.size = 11
     ws.oddFooter.center.font = FONT
 
@@ -161,22 +175,23 @@ def build_header_row(ws):
         style(ws, coord, text, size=8)
 
 
-def build_rows(ws):
-    for r in range(DETAIL_START, DETAIL_START + ROWS_PER_PAGE):
+def build_rows(ws, rows, total_row):
+    for r in range(DETAIL_START, DETAIL_START + rows):
         for col in COLS:
             style(ws, f"{col}{r}", None, size=10, numfmt=COLUMN_FORMATS[col])
     # 合计行：B 列静态「合计」，其余数值列由引擎在尾页写入
     for col in COLS:
         if col == "B":
-            style(ws, f"B{TOTAL_ROW}", "合计", size=10, align="left", indent=4)
+            style(ws, f"B{total_row}", "合计", size=10, align="left", indent=4)
         else:
-            style(ws, f"{col}{TOTAL_ROW}", None, size=10, numfmt=COLUMN_FORMATS[col])
+            style(ws, f"{col}{total_row}", None, size=10, numfmt=COLUMN_FORMATS[col])
 
 
 def build_sheet(ws, first: bool, params):
     set_columns(ws, params)
+    rows, total_row, sign_rows, last_row = page_layout(first)
     heights = params["first_heights"] if first else params["next_heights"]
-    for r in range(DETAIL_START, DETAIL_START + ROWS_PER_PAGE):
+    for r in range(DETAIL_START, DETAIL_START + rows):
         ws.row_dimensions[r].height = 24.0
     for r, h in heights.items():
         ws.row_dimensions[int(r)].height = float(h)
@@ -213,17 +228,17 @@ def build_sheet(ws, first: bool, params):
     style(ws, "K8", None, size=11, align="left", valign="top", border=False)
 
     build_header_row(ws)
-    build_rows(ws)
+    build_rows(ws, rows, total_row)
 
     # 尾页签名行：底部对齐到官方 y（负责人 426–437，缴费单位 455–466）
-    merged(ws, f"A{SIGN_ROWS[0]}:E{SIGN_ROWS[0]}", border=False)
-    style(ws, f"A{SIGN_ROWS[0]}", None, size=11, align="left", valign="bottom", border=False)
-    merged(ws, f"J{SIGN_ROWS[0]}:N{SIGN_ROWS[0]}", border=False)
-    style(ws, f"J{SIGN_ROWS[0]}", None, size=11, align="left", valign="bottom", border=False)
-    merged(ws, f"A{SIGN_ROWS[1]}:D{SIGN_ROWS[1]}", border=False)
-    style(ws, f"A{SIGN_ROWS[1]}", None, size=11, align="left", valign="bottom", border=False)
+    merged(ws, f"A{sign_rows[0]}:E{sign_rows[0]}", border=False)
+    style(ws, f"A{sign_rows[0]}", None, size=11, align="left", valign="bottom", border=False)
+    merged(ws, f"J{sign_rows[0]}:N{sign_rows[0]}", border=False)
+    style(ws, f"J{sign_rows[0]}", None, size=11, align="left", valign="bottom", border=False)
+    merged(ws, f"A{sign_rows[1]}:D{sign_rows[1]}", border=False)
+    style(ws, f"A{sign_rows[1]}", None, size=11, align="left", valign="bottom", border=False)
 
-    setup_page(ws, params)
+    setup_page(ws, params, last_row)
 
 
 def build_template(destination: Path, params=None) -> Path:
