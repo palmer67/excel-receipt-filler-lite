@@ -368,3 +368,165 @@ def test_paginate_rows_matches_official_split_rules():
     assert [len(chunk) for chunk in detail_workbook.paginate_rows(rows[:27], injury)] == [14, 13]
     assert [len(chunk) for chunk in detail_workbook.paginate_rows(rows[:31], injury)] == [14, 17, 0]
     assert [len(chunk) for chunk in detail_workbook.paginate_rows(rows[:29], medical)] == [12, 13, 4]
+
+
+class _FakePdfConverter:
+    """测试用：不写真实 PDF，只写占位文件，避免启动 WPS。"""
+
+    def open(self):
+        return self
+
+    def close(self):
+        pass
+
+    def export(self, xlsx_path, pdf_path):
+        Path(pdf_path).write_bytes(b"%PDF-1.4 fake")
+        return Path(pdf_path)
+
+
+def test_info_fields_and_missing_fields_flagged_and_summary(tmp_path):
+    config, template_path = template_map()["工伤缴费明细"]
+    path = tmp_path / "焦点202605工伤保险-GH.xlsx"
+    write_injury_source(path, count=3)
+    # 抹掉单位名称与社保编码标签所在单元格
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["A4"] = "无标签编码文本"
+    sheet["A5"] = "无标签名称文本"
+    book.save(path)
+    book.close()
+
+    item = detail_batch.scan_detail_file(path, path.name, config, template_path)
+    assert not item.ok
+    assert "社保编码" in item.missing_fields and "单位名称" in item.missing_fields
+    assert detail_batch.missing_info_summary([item]) == [(path.name, item.missing_fields)]
+    assert "缺少表头/单位信息" in item.status_text and "社保编码" in item.status_text
+
+    # 在界面里补齐后，item 立即恢复通过；未补齐其余字段时仍标缺
+    detail_batch.apply_item_overrides(item, {"单位名称": "补填的单位有限公司"})
+    assert item.missing_fields == ["社保编码"] and not item.ok
+    detail_batch.apply_item_overrides(item, {"社保编码": "202101062439"})
+    assert item.ok and item.missing_fields == [] and item.meta_overrides == {
+        "单位名称": "补填的单位有限公司", "社保编码": "202101062439"}
+
+
+def test_apply_item_overrides_exports_modified_date_and_unit_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(detail_batch, "PdfConverter", _FakePdfConverter)
+    monkeypatch.setattr(detail_batch, "finalize_detail_pdf", lambda *args, **kwargs: None)
+    config, template_path = template_map()["工伤缴费明细"]
+    src = tmp_path / "焦点202605工伤保险-GH.xlsx"
+    write_injury_source(src, count=13)
+    item = detail_batch.scan_detail_file(src, src.name, config, template_path)
+    assert item.ok, item.errors
+
+    detail_batch.apply_item_overrides(
+        item, {"经办日期": "2026年07月09日", "单位名称": "改过名字的有限公司"})
+    assert item.ok, item.errors
+    out = tmp_path / "out"
+    result = detail_batch.export_batch_items([item], out)
+    assert result["success"] == 1 and result["failed"] == 0
+
+    book = load_workbook(out / f"{item.output_stem}.xlsx")
+    sheet = book["第1页"]
+    assert "2026年07月09日" in str(sheet["K7"].value)
+    assert "改过名字的有限公司" in str(sheet["A8"].value)
+    # 尾页 alias 字段（缴费单位负责人 / 经办人 / 缴费单位）跟随新单位名称
+    last = book[f"第{item.pages}页"]
+    last_text = " ".join(str(cell.value or "") for row in last.iter_rows() for cell in row)
+    assert "改过名字的有限公司" in last_text
+    book.close()
+
+    # 清空必填项时导出整批被拦下，不产出半成品
+    detail_batch.apply_item_overrides(item, {"经办日期": "   "})
+    assert not item.ok and "经办日期" in item.missing_fields
+    with pytest.raises(ValueError, match="未通过校验"):
+        detail_batch.export_batch_items([item], tmp_path / "out_blocked")
+
+    # 恢复源表原值后回到初始提取结果
+    detail_batch.reset_item_overrides(item)
+    assert item.ok and item.meta == item.extracted_meta and not item.meta_overrides
+
+
+def test_medical_info_fields_are_three_header_meta_fields(tmp_path):
+    config, template_path = template_map()["医保缴费明细"]
+    src = tmp_path / "焦点202605医疗保险GH.xlsx"
+    write_medical_source(src, count=13)
+    item = detail_batch.scan_detail_file(src, src.name, config, template_path)
+    assert item.ok, item.errors
+    fields = detail_batch.info_fields_for_config(config)
+    # 医保/生育表头单位信息就是 3 项：单位名称、单位编号、打印日期
+    assert [key for key, _label, _m in fields] == ["单位名称", "单位编号", "打印日期"]
+    assert all(is_meta for _k, _l, is_meta in fields)
+    assert detail_batch.info_fields_for_config(
+        template_map()["养老缴费明细"][0])[0:5] == [
+        ("单位名称", "单位名称", True), ("社保编码", "社保编码", True),
+        ("经办日期", "经办日期", True), ("险种类型", "险种类型", True),
+        ("缴费期间", "缴费期间", True)]
+
+    detail_batch.apply_item_overrides(item, {"打印日期": "2026年07月01日", "单位编号": "35050000000000999999"})
+    assert item.ok, item.errors
+    assert item.meta["打印日期"] == "2026年07月01日"
+    assert item.meta["单位编号"] == "35050000000000999999"
+
+
+def test_apply_to_same_unit_syncs_matching_files_only(tmp_path):
+    injury_cfg, injury_tp = template_map()["工伤缴费明细"]
+    med_cfg, med_tp = template_map()["医保缴费明细"]
+    root = tmp_path
+    items = []
+    for name, month, cfg, tp in [
+        ("a/焦点202605工伤保险-GH.xlsx", 5, injury_cfg, injury_tp),
+        ("a/焦点202606工伤保险-GH.xlsx", 6, injury_cfg, injury_tp),
+    ]:
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_injury_source(p, month=month, count=3)
+        items.append(detail_batch.scan_detail_file(p, name, cfg, tp))
+    med = root / "b/焦点202605医疗保险GH.xlsx"
+    med.parent.mkdir(parents=True, exist_ok=True)
+    write_medical_source(med, count=3)
+    items.append(detail_batch.scan_detail_file(med, med.relative_to(root).as_posix(), med_cfg, med_tp))
+
+    # 另一个单位（不同单位名称，也不与源编码相同）
+    other_p = root / "c/焦点202605工伤保险-GH.xlsx"
+    other_p.parent.mkdir(parents=True, exist_ok=True)
+    write_injury_source(other_p, month=5, count=3)
+    book = load_workbook(other_p)
+    book.active["A5"] = "单位名称：  另一家单位有限公司"
+    book.active["A4"] = "社保编码：  202199999999"
+    book.save(other_p)
+    book.close()
+    other_item = detail_batch.scan_detail_file(other_p, other_p.relative_to(root).as_posix(),
+                                               injury_cfg, injury_tp)
+    items.append(other_item)
+    assert all(i.ok for i in items)
+
+    changed = detail_batch.apply_to_same_unit(
+        items, items[0],
+        {"单位名称": "统一更正单位有限公司", "社保编码": "202101069999", "经办日期": "2026年09月09日"},
+        include_dates=False)
+    # 本文件 + 同单位工伤 1 个 + 同单位名称的医保 1 个 = 3 个；另一家单位不动
+    assert len(changed) == 3 and other_item not in changed
+    assert items[1].meta["单位名称"] == "统一更正单位有限公司"
+    assert items[1].meta["社保编码"] == "202101069999"
+    assert items[1].meta["经办日期"] != "2026年09月09日"  # 默认不连带同步日期
+    # 医保的单位编号字段没有被工伤的社保编码串改
+    assert items[2].meta["单位名称"] == "统一更正单位有限公司"
+    assert "单位编号" in items[2].meta and items[2].meta["单位编号"] == "35050000000000322162"
+    assert other_item.meta["单位名称"] == "另一家单位有限公司"
+    # 期间不同，不会因同步触发输出重名
+    assert items[0].output_stem != items[1].output_stem
+
+
+def test_export_revalidates_stale_missing_info(tmp_path, monkeypatch):
+    monkeypatch.setattr(detail_batch, "PdfConverter", _FakePdfConverter)
+    monkeypatch.setattr(detail_batch, "finalize_detail_pdf", lambda *args, **kwargs: None)
+    config, template_path = template_map()["工伤缴费明细"]
+    src = tmp_path / "焦点202605工伤保险-GH.xlsx"
+    write_injury_source(src, count=3)
+    item = detail_batch.scan_detail_file(src, src.name, config, template_path)
+    # 模拟绕过 apply_item_overrides 直接改了 meta 的脏状态，导出前 revalidate 也能拦住
+    item.meta["单位名称"] = ""
+    with pytest.raises(ValueError, match="未通过校验"):
+        detail_batch.export_batch_items([item], tmp_path / "out")
+    assert item.missing_fields and "单位名称" in item.missing_fields

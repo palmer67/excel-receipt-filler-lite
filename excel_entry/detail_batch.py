@@ -65,6 +65,15 @@ class BatchDetailItem:
     pages: int = 0
     output_stem: str = ""
     meta: dict = field(default_factory=dict)
+    extracted_meta: dict = field(default_factory=dict)
+    meta_overrides: dict = field(default_factory=dict)
+    row_overrides: dict = field(default_factory=dict)
+    missing_fields: list[str] = field(default_factory=list)
+    headers: list = field(default_factory=list)
+    first_row: int = 0
+    last_row: int = 0
+    source_total_values: dict = field(default_factory=dict)
+    missing_headers: list = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     records: list = field(default_factory=list)
@@ -271,186 +280,365 @@ def _period_from_text(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _meta_keys(config: dict) -> list[str]:
+    keys = list(dict.fromkeys([
+        *(config.get("fields") or {}).keys(),
+        *(config.get("first_fields") or {}).keys(),
+        *(config.get("tail_fields") or {}).keys(),
+    ]))
+    return keys
+
+
+def info_fields_for_config(config: dict) -> list[tuple[str, str, bool]]:
+    """返回本模板「表头单位信息」字段 [(字段键, 显示标签, True)]，字段数量与模板一一对应：
+
+    - 养老 / 工伤（6 项）：单位名称、社保编码、经办日期、险种类型、缴费期间、文件检验码；
+    - 医保 / 生育（3 项）：单位名称、单位编号、打印日期。
+    不把明细行里的险种类型/费款所属期混进表头单位信息字段（它们在编辑弹窗顶部只读展示）。
+    """
+    meta_keys = set(_meta_keys(config))
+    if "社保编码" in meta_keys:
+        order = ["单位名称", "社保编码", "经办日期", "险种类型", "缴费期间", "文件检验码"]
+    elif "单位编号" in meta_keys:
+        order = ["单位名称", "单位编号", "打印日期"]
+    else:
+        order = []
+    for key in meta_keys:
+        if key not in ("缴费单位负责人", "经办人", "缴费单位") and key not in order:
+            order.append(key)
+    return [(key, key, True) for key in order if key in meta_keys]
+
+
+def current_field_value(item: BatchDetailItem, key: str, is_meta: bool) -> str:
+    if is_meta:
+        return _text(item.meta.get(key))
+    if key in item.row_overrides:
+        return item.row_overrides[key]
+    rows = detail_rows(item.records, item.config or {}, item.meta)
+    values = [_text(row.get(key)) for row in rows if _text(row.get(key))]
+    return max(set(values), key=values.count) if values else ""
+
+
+def effective_rows(item: BatchDetailItem) -> list[dict]:
+    """当前生效的明细行（含用户在页签里对险种类型 / 费款所属期等明细行字段的修改）。"""
+    rows = detail_rows(item.records, item.config or {}, item.meta)
+    if item.row_overrides:
+        rows = [dict(row, **item.row_overrides) for row in rows]
+    return rows
+
+
+def revalidate_item(item: BatchDetailItem) -> BatchDetailItem:
+    """基于已解析的记录 + 当前 meta/行覆盖值重新校验（改完信息后立即调用，不重读源文件）。"""
+    config = item.config or {}
+    if not item.headers or not item.records:
+        return item
+    errors: list[str] = []
+    errors.extend(item.missing_headers and [
+        "源表表头与模板不匹配，缺少列：" + "、".join(item.missing_headers[:6])
+        + (f" 等 {len(item.missing_headers)} 处" if len(item.missing_headers) > 6 else "")
+    ] or [])
+    rows = effective_rows(item)
+    expected_rows = item.last_row - item.first_row + 1
+    item.rows_count = len(rows)
+    if len(rows) != expected_rows:
+        errors.append(f"明细行数不符：数据区第 {item.first_row}–{item.last_row} 行共 {expected_rows} 行，"
+                      f"解析出 {len(rows)} 条（有空白行/说明行被跳过）")
+
+    columns = (config.get("detail") or {}).get("columns") or {}
+    mappings = config.get("mappings") or {}
+    missing: dict[str, int] = {}
+    for row in rows:
+        for field_name in config.get("required") or []:
+            if not _text(row.get(field_name)):
+                missing[field_name] = missing.get(field_name, 0) + 1
+    for field_name, count in missing.items():
+        errors.append(f"必填字段“{field_name}”为空（{count} 行）")
+
+    if rows and "序号" in mappings:
+        bad_seq = [index for index, row in enumerate(rows, 1)
+                   if _text(row.get("序号")) != str(index)]
+        if bad_seq:
+            first = bad_seq[0]
+            errors.append(f"序号不连续：第 {first} 条应为“{first}”，实际为"
+                          f"“{_text(rows[first - 1].get('序号'))}”（共 {len(bad_seq)} 处）")
+
+    totals = compute_totals(rows, config)
+    for field_name in ((config.get("detail") or {}).get("total_fields") or {}).values():
+        calculated = totals.get(field_name)
+        source_text = item.source_total_values.get(field_name, "")
+        source_value = to_decimal(source_text)
+        if calculated is None and source_value is None:
+            continue
+        if calculated is None or source_value is None or calculated != source_value:
+            shown = f"{calculated:,.2f}" if calculated is not None else "空"
+            errors.append(f"合计不一致：{field_name} 源表合计 {source_text or '空'}，按明细重算 {shown}")
+    item.amount = f"{summary_amount(totals, config):,.2f}"
+    item.pages = len(paginate_rows(rows, config)) if rows else 0
+
+    meta = item.meta
+    expected_kind = normalize_checkbox((config.get("meta") or {}).get("险种类型") or "")
+    if expected_kind:
+        actual_kind = _text(meta.get("险种类型"))
+        if not actual_kind:
+            errors.append("源表里没有找到“险种类型”")
+        elif actual_kind != expected_kind:
+            errors.append(f"险种类型不符：源表为“{actual_kind}”，模板为“{expected_kind}”（可能选错模板）")
+    keyword = _row_kind_keyword(config)
+    if keyword and rows:
+        row_kinds = sorted({_text(row.get("险种类型")) for row in rows if _text(row.get("险种类型"))})
+        wrong = [value for value in row_kinds if keyword not in value]
+        if wrong:
+            errors.append(f"明细的险种类型与模板“{item.template_name}”不符（应含“{keyword}”）："
+                          + "、".join(wrong[:3]))
+
+    # 费款所属期（明细行）与期间代码
+    source_rows = detail_rows(item.records, config, meta)
+    period_field = "费款所属期" if "费款所属期" in columns.values() else ""
+    source_period_code = ""
+    source_period_text = ""
+    if period_field and source_rows:
+        source_period_values = sorted({_text(row.get(period_field)) for row in source_rows
+                                       if _text(row.get(period_field))})
+        if len(source_period_values) == 1:
+            parsed_source = _period_from_text(source_period_values[0])
+            if parsed_source:
+                source_period_code = parsed_source[1]
+    if period_field and rows:
+        period_values = sorted({_text(row.get(period_field)) for row in rows if _text(row.get(period_field))})
+        if not period_values:
+            errors.append("明细行“费款所属期”全部为空，无法确定所属月份")
+        elif len(period_values) > 1:
+            errors.append("费款所属期不一致：" + "、".join(period_values[:4]))
+        else:
+            parsed = _period_from_text(period_values[0])
+            if parsed is None:
+                errors.append(f"费款所属期格式无法识别：{period_values[0]}")
+            else:
+                item.period, item.period_code = parsed
+                if "账目年月" in columns.values():
+                    first_code = item.period_code.split("-")[0]
+                    bad_months = sorted({_text(row.get("账目年月")) for row in rows
+                                         if _text(row.get("账目年月"))
+                                         and not _text(row.get("账目年月")).startswith(first_code)})
+                    if bad_months:
+                        errors.append(f"账目年月与费款所属期不一致：{bad_months[0]}")
+    else:
+        during = _text(meta.get("缴费期间"))
+        if during:
+            parsed = _period_from_text(during)
+            if parsed is None:
+                errors.append(f"缴费期间格式无法识别：{during}")
+            else:
+                item.period, item.period_code = parsed
+        else:
+            errors.append("无法确定费款所属期：模板与源表都没有“缴费期间”/“费款所属期”")
+
+    # 表头“缴费期间”被手工改过且合法时，显示期间与输出文件名随之更新
+    if "缴费期间" in item.meta_overrides:
+        during = _text(meta.get("缴费期间"))
+        parsed = _period_from_text(during) if during else None
+        if during and parsed is None:
+            errors.append(f"缴费期间格式无法识别：{during}（应为 2026年05月至2026年05月 或 202605）")
+        elif parsed:
+            item.period, item.period_code = parsed
+
+    # 文件名里的 6 位年月与源表原始所属期核对（不受手工改表头影响）
+    check_code = source_period_code or item.period_code
+    if check_code:
+        name_month = re.search(r"(20\d{2})(0[1-9]|1[0-2])", Path(item.path).stem)
+        if name_month:
+            token = name_month.group(1) + name_month.group(2)
+            if token != check_code[:6]:
+                errors.append(f"文件名里的月份 {token} 与表内费款所属期 {check_code[:6]} 不一致")
+
+    # 元信息完备：非 alias 的 meta 字段 + 模板适用的险种类型/期间（明细行字段）
+    merged_meta = _resolve_meta(meta, config)
+    alias_keys = set((config.get("meta_aliases") or {}).keys())
+    missing_fields: list[str] = []
+    # 只列根字段：缴费单位负责人/经办人/缴费单位等 alias 自动跟随单位名称，不重复报缺
+    for key in _meta_keys(config):
+        if key in alias_keys:
+            continue
+        if not _text(meta.get(key)) and key not in missing_fields:
+            missing_fields.append(key)
+    if "险种类型" in columns.values() and "险种类型" not in _meta_keys(config):
+        if rows and not any(_text(row.get("险种类型")) for row in rows) and "险种类型" not in missing_fields:
+            missing_fields.append("险种类型")
+    # 兼容原有提示语义：文件检验码等找不到时包含具体字段名
+    if missing_fields:
+        errors.append("缺少表头/单位信息：" + "、".join(missing_fields))
+    item.missing_fields = missing_fields
+
+    for id_field in ("居民身份证号码", "证件号码"):
+        if id_field not in columns.values() and id_field not in mappings:
+            continue
+        bad_ids = [_text(row.get(id_field)) for row in rows
+                   if _text(row.get(id_field)) and not _ID_PATTERN.match(_text(row.get(id_field)))]
+        if bad_ids:
+            item.warnings.append(f"{id_field}格式异常 {len(bad_ids)} 行（如 {bad_ids[0]}）")
+
+    item.errors = errors
+    if item.period_code:
+        item.output_stem = _safe_stem(f"{item.template_name}_{item.period_code}")
+    else:
+        item.output_stem = ""
+    return item
+
+
+def apply_item_overrides(item: BatchDetailItem, values: dict[str, str]) -> BatchDetailItem:
+    """把界面编辑后的字段值写入本文件：meta 字段存 meta_overrides，明细行字段存 row_overrides。"""
+    is_meta_map = {key: is_meta for key, _label, is_meta in info_fields_for_config(item.config or {})}
+    meta_set = set(_meta_keys(item.config or {}))
+    for key, raw in values.items():
+        value = "" if raw is None else str(raw).strip()
+        if key in meta_set or is_meta_map.get(key, True):
+            original = _text(item.extracted_meta.get(key))
+            if value != original:
+                item.meta_overrides[key] = value
+            else:
+                item.meta_overrides.pop(key, None)
+            item.meta = {**item.extracted_meta, **item.meta_overrides}
+        else:
+            item.row_overrides[key] = value
+    # 明细行的「账目年月」（如 202605-202605）与「费款所属期」同源：手工改费款所属期时一并同步，
+    # 避免改完所属期反而触发“账目年月与费款所属期不一致”。
+    if "费款所属期" in values and "账目年月" in (item.config.get("mappings") or {}):
+        code = _text(values.get("费款所属期"))
+        parsed = _period_from_text(code)
+        if parsed and parsed[1]:
+            parts = parsed[1].split("-")
+            item.row_overrides["账目年月"] = parts[0] if len(parts) == 1 else f"{parts[0]}-{parts[1]}"
+    item.meta = {**item.extracted_meta, **item.meta_overrides}
+    return revalidate_item(item)
+
+
+def reset_item_overrides(item: BatchDetailItem) -> BatchDetailItem:
+    """清除本文件手工修改，恢复源表自动提取的原值。"""
+    item.meta_overrides = {}
+    item.row_overrides = {}
+    item.meta = dict(item.extracted_meta)
+    return revalidate_item(item)
+
+
+def apply_to_same_unit(items: list[BatchDetailItem], source_item: BatchDetailItem,
+                       values: dict[str, str], include_dates: bool = False) -> list[BatchDetailItem]:
+    """先保存本文件修改，再把单位信息同步到同单位（同单位名称/社保编码/单位编号）的其他文件。
+
+    同步范围：单位名称（跨险种同步）；社保编码 / 单位编号（仅同步到具有同一字段的模板）；
+    险种类型（仅同步到同险种模板）；include_dates=True 时连同经办日期/打印日期一起同步。
+    缴费期间与文件检验码按月/按文件不同，永不同步。
+    """
+    apply_item_overrides(source_item, values)
+    meta_keys = set(_meta_keys(source_item.config or {}))
+    name_new = _text(values.get("单位名称"))
+    name_old = _text(source_item.extracted_meta.get("单位名称"))
+    def same_unit(other: BatchDetailItem) -> bool:
+        if other is source_item:
+            return True
+        other_names = {_text(other.meta.get("单位名称")), _text(other.extracted_meta.get("单位名称"))}
+        other_names.discard("")
+        if (name_new and name_new in other_names) or (name_old and name_old in other_names):
+            return True
+        for key in ("社保编码", "单位编号"):
+            source_codes = {_text(source_item.meta.get(key)), _text(source_item.extracted_meta.get(key))}
+            source_codes.discard("")
+            other_codes = {_text(other.meta.get(key)), _text(other.extracted_meta.get(key))}
+            other_codes.discard("")
+            if source_codes & other_codes:
+                return True
+        return False
+
+    changed = [source_item]
+    for other in items:
+        if other is source_item or other.config is None or not same_unit(other):
+            continue
+        other_meta_keys = set(_meta_keys(other.config))
+        subset: dict[str, str] = {}
+        for key, value in values.items():
+            if key == "单位名称" and "单位名称" in other_meta_keys:
+                subset[key] = value
+            elif key in ("社保编码", "单位编号") and key in other_meta_keys and key in meta_keys:
+                subset[key] = value
+            elif key == "险种类型" and other.template_name == source_item.template_name:
+                subset[key] = value
+            elif include_dates and key in ("经办日期", "打印日期") and key in other_meta_keys:
+                subset[key] = value
+        if subset:
+            apply_item_overrides(other, subset)
+            changed.append(other)
+    flag_duplicate_outputs(items)
+    return changed
+
+
+def missing_info_summary(items) -> list[tuple[str, list[str]]]:
+    """汇总本批缺单位/表头信息的文件：[(源文件相对路径, 缺失字段列表)]。"""
+    return [(item.relative, list(item.missing_fields)) for item in items if item.missing_fields]
+
+
+def revalidate_batch(items: list[BatchDetailItem]) -> list[BatchDetailItem]:
+    for item in items:
+        revalidate_item(item)
+    flag_duplicate_outputs(items)
+    return items
+
+
 def scan_detail_file(path: Path, relative: str, config: dict, template_path, sheet_name: str | None = None) -> BatchDetailItem:
     """扫描并校验单个源文件；不写任何文件，错误都收集在 item.errors 里。"""
     path = Path(path)
     item = BatchDetailItem(path=path, relative=relative, template_name=str(config.get("name") or ""),
                            template_path=Path(template_path) if template_path else None, config=config)
-    errors = item.errors
     try:
         defaults = config.get("import_defaults") or {}
         header_row, first_row = defaults.get("header_row"), defaults.get("first_row")
         if not isinstance(header_row, int) or not isinstance(first_row, int):
-            errors.append("模板缺少 import_defaults.header_row / first_row，无法确定表头与数据起始行")
+            item.errors.append("模板缺少 import_defaults.header_row / first_row，无法确定表头与数据起始行")
             return item
         sheet, values = _read_sheet_values(path, sheet_name or (config.get("batch") or {}).get("sheet"))
         item.sheet = sheet
     except Exception as exc:
-        errors.append(f"无法读取工作簿：{exc}")
+        item.errors.append(f"无法读取工作簿：{exc}")
         return item
 
     try:
         if header_row < 1 or header_row > len(values):
-            errors.append(f"表头行 {header_row} 超出工作表范围（共 {len(values)} 行）")
+            item.errors.append(f"表头行 {header_row} 超出工作表范围（共 {len(values)} 行）")
             return item
         headers = _headers_from_row(values[header_row - 1])
+        item.headers = headers
+        item.first_row = first_row
         mappings = config.get("mappings") or {}
-        columns = (config.get("detail") or {}).get("columns") or {}
-        missing_headers = [f"{target}←{source}" for target, source in mappings.items()
-                           if not str(source).startswith(("公共:", "固定:")) and source not in headers]
-        if missing_headers:
-            errors.append("源表表头与模板不匹配，缺少列：" + "、".join(missing_headers[:6])
-                          + (f" 等 {len(missing_headers)} 处" if len(missing_headers) > 6 else ""))
+        item.missing_headers = [f"{target}←{source}" for target, source in mappings.items()
+                                if not str(source).startswith(("公共:", "固定:")) and source not in headers]
         marker_field = total_marker_field(config)
         marker_source = mappings.get(marker_field, marker_field)
         if marker_source not in headers:
-            errors.append(f"找不到合计判定列“{marker_source}”，无法确定数据范围")
+            item.errors.append(f"找不到合计判定列“{marker_source}”，无法确定数据范围")
             return item
         marker_index = headers.index(marker_source)
         total_row = next((row for row in range(first_row, len(values) + 1)
                           if _text(values[row - 1][marker_index]).startswith("合计")), None)
         if total_row is None:
-            errors.append("未找到“合计”行，无法确定数据到哪一行结束")
+            item.errors.append("未找到“合计”行，无法确定数据到哪一行结束")
             return item
         last_row = total_row - 1
         if last_row < first_row:
-            errors.append("合计行之前没有数据行")
+            item.errors.append("合计行之前没有数据行")
             return item
+        item.last_row = last_row
 
-        meta = extract_source_meta(values, config)
-        item.meta = meta
-        records = read_excel(path, sheet, header_row, first_row, last_row)
-        rows = detail_rows(records, config, meta)
-        item.records = records
-        item.rows_count = len(rows)
-        expected_rows = last_row - first_row + 1
-        if len(rows) != expected_rows:
-            errors.append(f"明细行数不符：数据区第 {first_row}–{last_row} 行共 {expected_rows} 行，"
-                          f"解析出 {len(rows)} 条（有空白行/说明行被跳过）")
-
-        # 必填字段
-        missing: dict[str, int] = {}
-        for row in rows:
-            for field_name in config.get("required") or []:
-                if not _text(row.get(field_name)):
-                    missing[field_name] = missing.get(field_name, 0) + 1
-        for field_name, count in missing.items():
-            errors.append(f"必填字段“{field_name}”为空（{count} 行）")
-
-        # 序号连续 1..N（源表合计行之前不应缺号、重号）
-        if rows and "序号" in mappings:
-            bad_seq = [index for index, row in enumerate(rows, 1)
-                       if _text(row.get("序号")) != str(index)]
-            if bad_seq:
-                first = bad_seq[0]
-                errors.append(f"序号不连续：第 {first} 条应为“{first}”，实际为"
-                              f"“{_text(rows[first - 1].get('序号'))}”（共 {len(bad_seq)} 处）")
-
-        # 合计：按明细重算，与源表合计行逐字段比对
-        totals = compute_totals(rows, config)
         total_fields = (config.get("detail") or {}).get("total_fields") or {}
-        total_row_values = {}
+        item.source_total_values = {}
         for field_name in total_fields.values():
             source = mappings.get(field_name, "")
             if source in headers:
-                total_row_values[field_name] = _text(values[total_row - 1][headers.index(source)])
-        for field_name in total_fields.values():
-            calculated = totals.get(field_name)
-            source_text = total_row_values.get(field_name, "")
-            source_value = to_decimal(source_text)
-            if calculated is None and source_value is None:
-                continue
-            if calculated is None or source_value is None or calculated != source_value:
-                shown = f"{calculated:,.2f}" if calculated is not None else "空"
-                errors.append(f"合计不一致：{field_name} 源表合计 {source_text or '空'}，按明细重算 {shown}")
-        item.amount = f"{summary_amount(totals, config):,.2f}"
-        item.pages = len(paginate_rows(rows, config)) if rows else 0
+                item.source_total_values[field_name] = _text(values[total_row - 1][headers.index(source)])
 
-        # 险种类型：模板表头里的勾选（养老/工伤）与每行险种（医保/生育）都要对得上
-        expected_kind = normalize_checkbox((config.get("meta") or {}).get("险种类型") or "")
-        if expected_kind:
-            actual_kind = _text(meta.get("险种类型"))
-            if not actual_kind:
-                errors.append("源表里没有找到“险种类型”")
-            elif actual_kind != expected_kind:
-                errors.append(f"险种类型不符：源表为“{actual_kind}”，模板为“{expected_kind}”（可能选错模板）")
-        keyword = _row_kind_keyword(config)
-        if keyword and rows:
-            row_kinds = sorted({_text(row.get("险种类型")) for row in rows if _text(row.get("险种类型"))})
-            wrong = [value for value in row_kinds if keyword not in value]
-            if wrong:
-                errors.append(f"明细的险种类型与模板“{item.template_name}”不符（应含“{keyword}”）："
-                              + "、".join(wrong[:3]))
-
-        # 费款所属期 / 缴费期间
-        period_field = "费款所属期" if "费款所属期" in columns.values() else ""
-        if period_field and rows:
-            period_values = sorted({_text(row.get(period_field)) for row in rows if _text(row.get(period_field))})
-            if not period_values:
-                errors.append("明细行“费款所属期”全部为空，无法确定所属月份")
-            elif len(period_values) > 1:
-                errors.append("费款所属期不一致：" + "、".join(period_values[:4]))
-            else:
-                parsed = _period_from_text(period_values[0])
-                if parsed is None:
-                    errors.append(f"费款所属期格式无法识别：{period_values[0]}")
-                else:
-                    item.period, item.period_code = parsed
-                    if "账目年月" in columns.values():
-                        first_code = item.period_code.split("-")[0]
-                        bad_months = sorted({_text(row.get("账目年月")) for row in rows
-                                             if _text(row.get("账目年月"))
-                                             and not _text(row.get("账目年月")).startswith(first_code)})
-                        if bad_months:
-                            errors.append(f"账目年月与费款所属期不一致：{bad_months[0]}")
-        elif rows or not period_field:
-            during = _text(meta.get("缴费期间"))
-            if during:
-                parsed = _period_from_text(during)
-                if parsed is None:
-                    errors.append(f"缴费期间格式无法识别：{during}")
-                else:
-                    item.period, item.period_code = parsed
-            else:
-                errors.append("无法确定费款所属期：模板与源表都没有“缴费期间”/“费款所属期”")
-
-        # 文件名里的 6 位年月应与表内所属期一致（文件名不带年月时跳过）
-        if item.period_code:
-            name_month = re.search(r"(20\d{2})(0[1-9]|1[0-2])", path.stem)
-            if name_month:
-                token = name_month.group(1) + name_month.group(2)
-                if token != item.period_code[:6]:
-                    errors.append(f"文件名里的月份 {token} 与表内费款所属期 {item.period_code[:6]} 不一致")
-
-        # 元信息完备（文件检验码、经办日期、社保编码、单位名称、单位编号、打印日期等）
-        alias_keys = set((config.get("meta_aliases") or {}).keys())
-        meta_keys = list(dict.fromkeys([
-            *(config.get("fields") or {}).keys(),
-            *(config.get("first_fields") or {}).keys(),
-            *(config.get("tail_fields") or {}).keys(),
-        ]))
-        merged_meta = _resolve_meta(meta, config)
-        missing_meta = []
-        for key in meta_keys:
-            value = _text(meta.get(key)) if key not in alias_keys else _text(merged_meta.get(key))
-            if not value:
-                missing_meta.append(key)
-        if missing_meta:
-            errors.append("源表里没有找到表头/页脚信息：" + "、".join(missing_meta))
-
-        # 证件号码只做提示，不阻塞（避免误伤港澳台等其它证件）
-        for id_field in ("居民身份证号码", "证件号码"):
-            if id_field not in columns.values() and id_field not in mappings:
-                continue
-            bad_ids = [_text(row.get(id_field)) for row in rows
-                       if _text(row.get(id_field)) and not _ID_PATTERN.match(_text(row.get(id_field)))]
-            if bad_ids:
-                item.warnings.append(f"{id_field}格式异常 {len(bad_ids)} 行（如 {bad_ids[0]}）")
-
-        if item.period_code:
-            item.output_stem = _safe_stem(f"{item.template_name}_{item.period_code}")
+        item.extracted_meta = extract_source_meta(values, config)
+        item.meta = dict(item.extracted_meta)
+        item.records = read_excel(path, sheet, header_row, first_row, last_row)
+        revalidate_item(item)
     except Exception as exc:
-        errors.append(f"校验出错：{exc}")
+        item.errors.append(f"校验出错：{exc}")
     return item
 
 
@@ -531,6 +719,8 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None)
     items = list(items)
     if not items:
         raise ValueError("没有可导出的文件，请先选择输入文件夹并完成扫描")
+    revalidate_batch(items)
+    revalidate_batch(items)
     invalid = [item for item in items if item.errors]
     if invalid:
         first = invalid[0]
@@ -568,7 +758,7 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None)
                       "stem": item.output_stem, "xlsx": "", "pdf": "", "status": "失败", "reason": ""}
             # 第一步：生成 xlsx 并核对行数、页数（不通过就整单失败，删掉半成品）
             try:
-                rows = detail_rows(item.records, item.config, item.meta)
+                rows = effective_rows(item)
                 summary = build_detail_workbook(rows, item.config, item.template_path, xlsx_target,
                                                 dict(item.meta))
                 if int(summary.get("rows", -1)) != item.rows_count:

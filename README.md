@@ -14,7 +14,7 @@
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-139%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-144%20passed-brightgreen">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
 
@@ -95,7 +95,7 @@ python run_app.py
 批次清单（成功/失败/跳过、失败原因、来源行号、金额合计）
 ```
 
-正式数据按险种 / 月份拆成多个源文件时（如 `养老保险/`、`工伤保险/` 等 4 个文件夹各 7 个月，共 28 个 xlsx），用顶栏「缴费明细批量」页签：选源文件夹 → 自动扫描并在表格列出每个文件匹配的模板、费款所属期、人数、合计金额、页数与校验结果 → 全部通过后点「开始批量导出」。一个源文件生成一份 `<模板名>_<YYYYMM>.xlsx / .pdf`（如 `工伤缴费明细_202605.pdf`），并在输出目录写《批量导出核对表.csv》；有问题的文件标红且整批不导出，修正源文件后重新扫描即可。
+正式数据按险种 / 月份拆成多个源文件时（如 `养老保险/`、`工伤保险/` 等 4 个文件夹各 7 个月，共 28 个 xlsx），用顶栏「缴费明细批量」页签：选源文件夹 → 自动扫描并在表格列出每个文件匹配的模板、费款所属期、人数、合计金额、页数与校验结果 → 全部通过后点「开始批量导出」。一个源文件生成一份 `<模板名>_<YYYYMM>.xlsx / .pdf`（如 `工伤缴费明细_202605.pdf`），并在输出目录写《批量导出核对表.csv》；建议按单个险种文件夹分批处理（各模板单位信息字段数不同：养老/工伤 6 项、医保/生育 3 项）；列表直接显示单位名称与社保编码/单位编号，双击行可查看并修改自动提取的单位信息（弹窗带原值对照、支持一键同步到同单位全部文件），空字段与缺信息行标红，导出前若有缺信息文件会弹窗汇总并整批拦截。
 
 详细操作与界面说明见 [docs/使用手册.md](docs/使用手册.md)。
 
@@ -168,7 +168,7 @@ excel_entry/          主程序
   ui_kit.py           自绘控件：按钮、菜单、下拉框
   record_table.py     自绘明细表与行内核对区
   runtime.py          离线运行、路径解析、OCR 能力判断
-tests/                139 项自动化测试
+tests/                144 项自动化测试
 tools/                模板生成脚本（医保/生育、养老/工伤）与开发辅助脚本
 templates/            内置汇入/汇出模板与医保/生育/养老/工伤四套明细模板
 examples/demo/        虚构公司的示例模板与数据

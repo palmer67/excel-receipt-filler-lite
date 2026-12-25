@@ -917,10 +917,9 @@ class App(tk.Tk):
 
         tk.Label(self.batch_detail_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9),
                  justify="left", anchor="w", wraplength=1040,
-                 text="把每个客户 Excel 各填成一份缴费明细表（xlsx + PDF），适合按月拆分的正式数据：按文件名 / 文件夹名"
-                      "自动识别养老、工伤、医保、生育模板（也可手动指定），从源表表头与页脚读取文件检验码、经办日期、"
-                      "社保编码、单位信息、打印日期等；导出前逐文件校验行数、序号、必填、合计与费款所属期，"
-                      "有问题的文件不会进入导出，完成后在输出目录生成《批量导出核对表.csv》。").pack(fill="x", pady=(0, 10))
+                 text="把每个客户 Excel 各填成一份缴费明细表（xlsx + PDF）：按文件名 / 文件夹名自动识别养老、工伤、医保、生育模板，"
+                      "自动从源表表头提取单位名称、社保编码/单位编号、经办/打印日期、险种类型、缴费期间等。双击任意行可查看提取值并手工修改"
+                      "（空字段标红），也可一键把单位信息同步到同单位全部文件；导出前统一汇总提醒缺信息的文件。").pack(fill="x", pady=(0, 10))
         dirs = tk.Frame(self.batch_detail_tab, bg=WINDOW_BG)
         dirs.pack(fill="x", pady=(0, 6))
         dirs.columnconfigure(1, weight=1)
@@ -954,29 +953,37 @@ class App(tk.Tk):
 
         card = tk.Frame(self.batch_detail_tab, bg=PANEL_BG)
         card.pack(fill="both", expand=True, pady=(0, 8))
-        columns = ("file", "template", "period", "rows", "amount", "pages", "status")
+        card.rowconfigure(0, weight=1)
+        card.columnconfigure(0, weight=1)
+        columns = ("file", "template", "unit", "code", "period", "rows", "amount", "pages", "status")
         self.batch_tree = ttk.Treeview(card, columns=columns, show="headings", selectmode="browse")
         for key, label, width, stretch in (
-                ("file", "源文件", 300, True), ("template", "模板", 100, False),
-                ("period", "费款所属期", 190, False), ("rows", "人数", 55, False),
-                ("amount", "合计金额", 95, False), ("pages", "页数", 50, False),
-                ("status", "校验结果", 340, True)):
+                ("file", "源文件", 210, True), ("template", "模板", 88, False),
+                ("unit", "单位名称", 190, False), ("code", "社保编码/单位编号", 185, False),
+                ("period", "费款所属期", 155, False), ("rows", "人数", 48, False),
+                ("amount", "合计金额", 88, False), ("pages", "页数", 44, False),
+                ("status", "校验结果", 260, True)):
             self.batch_tree.heading(key, text=label)
             self.batch_tree.column(key, width=width, minwidth=40, stretch=stretch,
-                                   anchor="w" if key in ("file", "status") else "center")
+                                   anchor="w" if key in ("file", "unit", "status") else "center")
         scroll_y = ttk.Scrollbar(card, orient="vertical", command=self.batch_tree.yview)
-        self.batch_tree.configure(yscrollcommand=scroll_y.set)
-        self.batch_tree.pack(side="left", fill="both", expand=True, padx=(1, 0), pady=1)
-        scroll_y.pack(side="right", fill="y")
+        scroll_x = ttk.Scrollbar(card, orient="horizontal", command=self.batch_tree.xview)
+        self.batch_tree.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        self.batch_tree.grid(row=0, column=0, sticky="nsew", padx=(1, 0), pady=(1, 0))
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
         self.batch_tree.tag_configure("bad", foreground=DANGER_TEXT)
         self.batch_tree.tag_configure("ok", foreground=TEXT)
         self.batch_tree.tag_configure("muted", foreground=WARNING_TEXT)
+        self.batch_tree.bind("<Double-1>", self._on_batch_tree_double)
 
         actions = tk.Frame(self.batch_detail_tab, bg=WINDOW_BG)
         actions.pack(fill="x")
         Button(actions, text="开始批量导出", command=self.run_batch_export, kind="primary",
                bg=WINDOW_BG, height=32).pack(side="left")
-        tk.Label(actions, text="一个源文件对应一份明细表；输出目录不能与源文件夹相同，源文件不会被修改",
+        Button(actions, text="查看 / 编辑单位信息", command=self.open_batch_item_editor,
+               kind="secondary", bg=WINDOW_BG, height=32).pack(side="left", padx=(8, 0))
+        tk.Label(actions, text="双击任意行查看/修改提取的单位信息；输出目录不能与源文件夹相同，源文件不会被修改",
                  bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 0))
 
     def detail_batch_templates(self):
@@ -1053,28 +1060,247 @@ class App(tk.Tk):
         def complete(items):
             self.batch_items = items
             self.populate_batch_tree()
-            ok = sum(1 for item in items if item.ok)
-            bad = len(items) - ok
-            if not items:
-                text = "源文件夹里没有 xlsx / xlsm 文件（Excel/WPS 的 ~$ 锁文件已自动跳过）"
-            else:
-                text = f"共 {len(items)} 个文件：通过 {ok}，需处理 {bad}"
-                text += ("（修正源文件后重新扫描；有问题的文件不会导出）" if bad
-                         else f"；预计输出 {ok} 份明细表")
+            text = self._batch_summary_text()
             self.batch_detail_summary.set(text)
             self.status.set(f"批量明细扫描完成：{text}")
 
         self.run_job(work, complete)
 
+    def _batch_summary_text(self):
+        items = self.batch_items
+        ok = sum(1 for item in items if item.ok)
+        bad = len(items) - ok
+        missing = sum(1 for item in items if item.missing_fields)
+        if not items:
+            return "源文件夹里没有 xlsx / xlsm 文件（Excel/WPS 的 ~$ 锁文件已自动跳过）"
+        text = f"共 {len(items)} 个文件：通过 {ok}，需处理 {bad}"
+        if missing:
+            text += f"（其中 {missing} 个缺单位信息，双击行补填）"
+        text += ("；全部通过后导出" if not bad else f"；预计输出 {ok} 份明细表")
+        return text
+
+    def _batch_row_values(self, item):
+        unit = item.meta.get("单位名称", "") or "（空）"
+        code = (item.meta.get("社保编码") or item.meta.get("单位编号") or "") or "（空）"
+        return (item.relative, item.template_name or "—", unit, code, item.period or "—",
+                item.rows_count if item.rows_count else "", item.amount,
+                item.pages if item.pages else "", item.status_text)
+
     def populate_batch_tree(self):
         tree = self.batch_tree
+        selected = tree.selection()
+        selected_index = int(selected[0]) if selected and str(selected[0]).isdigit() else None
         tree.delete(*tree.get_children())
-        for item in self.batch_items:
-            tree.insert("", "end", values=(
-                item.relative, item.template_name or "—", item.period or "—",
-                item.rows_count if item.rows_count else "", item.amount,
-                item.pages if item.pages else "", item.status_text),
-                tags=("ok",) if item.ok else ("bad",))
+        for index, item in enumerate(self.batch_items):
+            tag = "ok" if item.ok else ("bad" if (item.missing_fields or item.errors) else "muted")
+            tree.insert("", "end", iid=str(index), values=self._batch_row_values(item), tags=(tag,))
+        if selected_index is not None and selected_index < len(self.batch_items):
+            tree.selection_set(str(selected_index))
+            tree.focus(str(selected_index))
+
+    def refresh_batch_tree_items(self):
+        tree = self.batch_tree
+        existing = set(tree.get_children())
+        for index, item in enumerate(self.batch_items):
+            iid = str(index)
+            tag = "ok" if item.ok else ("bad" if (item.missing_fields or item.errors) else "muted")
+            if iid in existing:
+                tree.item(iid, values=self._batch_row_values(item), tags=(tag,))
+        self.batch_detail_summary.set(self._batch_summary_text())
+
+    def _on_batch_tree_double(self, event):
+        row_id = self.batch_tree.identify_row(event.y)
+        if row_id:
+            self.batch_tree.selection_set(row_id)
+            self.batch_tree.focus(row_id)
+            self.open_batch_item_editor(item=self.batch_items[int(row_id)])
+
+    def selected_batch_item(self):
+        selection = self.batch_tree.selection()
+        if not selection or not str(selection[0]).isdigit():
+            return None
+        index = int(selection[0])
+        return self.batch_items[index] if 0 <= index < len(self.batch_items) else None
+
+    def open_batch_item_editor(self, item=None):
+        """查看/编辑某个源文件自动提取的单位信息；支持一键同步到同单位全部文件。"""
+        if item is None:
+            item = self.selected_batch_item()
+        if item is None:
+            show_info("请先选择文件", "请在列表里单击或双击选择一个源文件，再查看 / 编辑单位信息。", parent=self)
+            return
+        if item.config is None:
+            show_warning("无法编辑", "该文件尚未匹配到明细模板，无法确定需要哪些单位信息字段。\n可先调整「匹配模板」后重新扫描。", parent=self)
+            return
+
+        dialog_key = f"batch_item_editor:{item.path}"
+        existing = self.dialogs.get(dialog_key)
+        if existing is not None and existing.winfo_exists():
+            existing.deiconify()
+            existing.lift()
+            return existing
+        dialog = tk.Toplevel(self)
+        dialog.title(f"单位信息 — {item.path.name}")
+        dialog.configure(bg=DIALOG_BG)
+        apply_window_theme(dialog)
+        dialog.minsize(900, 520)
+        dialog.geometry("940x580")
+        dialog.transient(self)
+
+        outer = tk.Frame(dialog, bg=DIALOG_BG)
+        outer.pack(fill="both", expand=True, padx=20, pady=16)
+
+        tk.Label(outer, text=f"{item.relative}　|　模板：{item.template_name}　|　"
+                             f"{item.rows_count} 人，合计 {item.amount}，{item.pages} 页",
+                 bg=DIALOG_BG, fg=TEXT_STRONG, font=(FONT_FAMILY, 11, "bold"), anchor="w").pack(fill="x")
+
+        status_var = tk.StringVar()
+        status_label = tk.Label(outer, textvariable=status_var, bg=DIALOG_BG, fg=DANGER_TEXT,
+                                font=BODY_FONT, anchor="w", justify="left", wraplength=820)
+        status_label.pack(fill="x", pady=(8, 4))
+        stem_var = tk.StringVar()
+        tk.Label(outer, textvariable=stem_var, bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 9),
+                 anchor="w").pack(fill="x", pady=(0, 6))
+
+        from .detail_workbook import detail_rows as detail_rows_for_item
+        row_ctx_parts = []
+        col_vals = ((item.config.get("detail") or {}).get("columns") or {}).values()
+        base_rows = detail_rows_for_item(item.records, item.config, item.meta)
+        if "险种类型" not in {k for k, _l, _m in detail_batch.info_fields_for_config(item.config)} \
+                and "险种类型" in col_vals and base_rows:
+            kinds = sorted({str(r.get("险种类型") or "").strip() for r in base_rows if str(r.get("险种类型") or "").strip()})
+            row_ctx_parts.append(f"明细行险种类型：{'、'.join(kinds[:3]) or '（空）'}")
+        if "费款所属期" in col_vals and base_rows:
+            row_ctx_parts.append(f"费款所属期（明细行）：{item.period or '（空）'}")
+        if row_ctx_parts:
+            tk.Label(outer, text="　|　".join(row_ctx_parts) + "（随明细行自动带出）",
+                     bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 9), anchor="w").pack(fill="x", pady=(0, 6))
+
+        grid = tk.Frame(outer, bg=DIALOG_BG)
+        grid.pack(fill="both", expand=True)
+        grid.columnconfigure(1, weight=1)
+
+        entries = {}
+        value_getters = {}
+        field_labels = {key: (label, is_meta) for key, label, is_meta in detail_batch.info_fields_for_config(item.config)}
+
+        def refresh_labels():
+            blank_labels = [label for key, (label, _is_m) in field_labels.items()
+                            if key in entries and not entries[key][0].get().strip()]
+            if blank_labels:
+                status_var.set(f"有字段为空：{'、'.join(blank_labels)}（点「保存到本文件」后该文件会被标红，不可导出）")
+                status_label.configure(fg=DANGER_TEXT)
+            else:
+                status_var.set(item.status_text)
+                status_label.configure(fg=DANGER_TEXT if not item.ok else SUCCESS_TEXT)
+            stem_var.set(f"导出文件：{item.output_stem or '—'}.xlsx / .pdf")
+
+        for row_index, (key, label, is_meta) in enumerate(
+                detail_batch.info_fields_for_config(item.config)):
+            var = tk.StringVar(value=detail_batch.current_field_value(item, key, is_meta))
+            label_widget = tk.Label(grid, text=label, bg=DIALOG_BG, fg=TEXT,
+                                    font=BODY_FONT, anchor="w", justify="left", wraplength=300)
+            label_widget.grid(row=row_index, column=0, sticky="w", padx=(0, 12), pady=5)
+            entry = tk.Entry(grid, textvariable=var, font=(FONT_FAMILY, 10), bg=PANEL_BG, fg=TEXT,
+                             bd=0, highlightthickness=1, highlightbackground=BORDER,
+                             highlightcolor=ACCENT, insertbackground=TEXT)
+            entry.grid(row=row_index, column=1, sticky="ew", pady=5)
+            orig_label = tk.Label(grid, text="", bg=DIALOG_BG, fg=MUTED,
+                                  font=(FONT_FAMILY, 9), anchor="w", justify="left", wraplength=240)
+            orig_label.grid(row=row_index, column=2, sticky="w", padx=(12, 0), pady=5)
+
+            def sync_visual(v=var, e=entry, lw=label_widget, ol=orig_label, k=key, m=is_meta):
+                value = v.get().strip()
+                original = detail_batch.current_field_value(
+                    type("RawView", (), {"meta": item.extracted_meta, "records": item.records,
+                                         "config": item.config, "row_overrides": {}})(), k, m)
+                if not value:
+                    e.configure(bg="#FDECEA", highlightbackground=DANGER_TEXT)
+                    lw.configure(fg=DANGER_TEXT, font=(FONT_FAMILY, 10, "bold"))
+                    ol.configure(text="为空！导出前必须填写", fg=DANGER_TEXT)
+                else:
+                    e.configure(bg=PANEL_BG, highlightbackground=BORDER)
+                    lw.configure(fg=TEXT_STRONG if k in item.meta_overrides or k in item.row_overrides else TEXT,
+                                 font=BODY_FONT)
+                    if value != original:
+                        ol.configure(text=f"已改（原：{original or '空'}）", fg=WARNING_TEXT)
+                    else:
+                        ol.configure(text=f"原值：{original}", fg=MUTED)
+
+            var.trace_add("write", lambda *_args, cb=sync_visual: (cb(), refresh_labels()))
+            entries[key] = (var, is_meta)
+            value_getters[key] = sync_visual
+            sync_visual()
+
+        refresh_labels()
+
+        bar = tk.Frame(outer, bg=DIALOG_BG)
+        bar.pack(fill="x", pady=(12, 0))
+
+        def collect_values():
+            return {key: var.get().strip() for key, (var, _is_meta) in entries.items()}
+
+        def after_batch_update(message):
+            detail_batch.flag_duplicate_outputs(self.batch_items)
+            self.refresh_batch_tree_items()
+            self.status.set(message)
+            refresh_labels()
+            for cb in value_getters.values():
+                cb()
+
+        def save_current(close_after=True):
+            detail_batch.apply_item_overrides(item, collect_values())
+            after_batch_update(f"已保存 {item.path.name} 的单位信息：" + item.status_text)
+            if close_after:
+                dialog.destroy()
+                if not item.ok:
+                    show_warning("已保存，但该文件仍未通过校验",
+                                 f"{item.path.name}：\n\n" + "\n".join(f"· {e}" for e in item.errors),
+                                 parent=self)
+
+        def apply_all():
+            values = collect_values()
+            changed = detail_batch.apply_to_same_unit(
+                self.batch_items, item, values,
+                include_dates=bool(sync_dates_var.get()))
+            after_batch_update(f"已把单位信息应用到 {len(changed)} 个同单位文件")
+            dialog.destroy()
+            others = max(0, len(changed) - 1)
+            scope_text = "单位名称、编号、险种类型" + ("、经办/打印日期" if sync_dates_var.get() else "")
+            show_info("应用到全部文件",
+                      f"已保存本文件的修改，并同步「{scope_text}」到另外 {others} 个同单位文件"
+                      f"（同单位名称或同社保编码/单位编号；缴费期间与文件检验码保持各文件原值）。\n\n"
+                      f"当前本批状态：{self.batch_detail_summary.get()}",
+                      parent=self)
+
+        def reset_original():
+            detail_batch.reset_item_overrides(item)
+            detail_batch.flag_duplicate_outputs(self.batch_items)
+            for key, (var, is_meta) in entries.items():
+                var.set(detail_batch.current_field_value(item, key, is_meta))
+            self.refresh_batch_tree_items()
+            self.status.set(f"已恢复 {item.path.name} 的源表原值")
+            refresh_labels()
+            for cb in value_getters.values():
+                cb()
+
+        Button(bar, text="保存到本文件", command=lambda: save_current(True), kind="primary",
+               bg=DIALOG_BG, height=32).pack(side="left")
+        Button(bar, text="应用到全部文件（同单位）", command=apply_all, kind="secondary",
+               bg=DIALOG_BG, height=32).pack(side="left", padx=(8, 0))
+        Button(bar, text="恢复源表原值", command=reset_original, kind="secondary",
+               bg=DIALOG_BG, height=32).pack(side="left", padx=(8, 0))
+        Button(bar, text="取消", command=dialog.destroy, kind="quiet",
+               bg=DIALOG_BG, height=32).pack(side="right")
+
+        sync_dates_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(outer, variable=sync_dates_var,
+                        text="点「应用到全部文件」时，连同经办日期 / 打印日期一起同步（默认只同步单位名称、编号、险种类型）"
+                        ).pack(anchor="w", pady=(8, 0))
+
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        self.track_dialog(dialog_key, dialog)
+        return dialog
 
     def run_batch_export(self):
         if not self.editable():
@@ -1083,13 +1309,32 @@ class App(tk.Tk):
         if not items:
             show_warning("还没有扫描结果", "请先选择源文件夹并完成扫描校验。", parent=self)
             return
+        detail_batch.revalidate_batch(items)
+        self.refresh_batch_tree_items()
         invalid = [item for item in items if item.errors]
         if invalid:
-            lines = "\n".join(f"{item.relative}：{item.errors[0]}" for item in invalid[:8])
-            if len(invalid) > 8:
-                lines += f"\n… 另有 {len(invalid) - 8} 个文件"
-            show_warning("存在未通过校验的文件",
-                         f"有 {len(invalid)} 个文件未通过校验，本批不会导出。\n请先修正源文件后重新扫描：\n\n{lines}",
+            missing_summary = detail_batch.missing_info_summary(items)
+            sections = []
+            if missing_summary:
+                missing_lines = [f"· {rel}（{next(i.template_name for i in items if i.relative == rel)}）：缺 {'、'.join(fields)}"
+                                 for rel, fields in missing_summary[:12]]
+                if len(missing_summary) > 12:
+                    missing_lines.append(f"… 另有 {len(missing_summary) - 12} 个文件缺信息")
+                sections.append(f"以下 {len(missing_summary)} 个文件缺少提取信息（请双击列表中的行补填）：\n"
+                                + "\n".join(missing_lines))
+            other_invalid = [item for item in invalid if not item.missing_fields or len(item.errors) > 1]
+            if other_invalid:
+                lines = []
+                for item in other_invalid[:8]:
+                    detail = [e for e in item.errors if not e.startswith("缺少表头/单位信息")]
+                    lines.append(f"· {item.relative}：{detail[0] if detail else item.errors[0]}")
+                if len(other_invalid) > 8:
+                    lines.append(f"… 另有 {len(other_invalid) - 8} 个文件")
+                sections.append(f"以下 {len(other_invalid)} 个文件存在其他校验问题：\n" + "\n".join(lines))
+            show_warning("导出前检查：存在未通过的文件",
+                         f"有 {len(invalid)} 个文件未通过校验，本批不会导出。\n\n"
+                         + "\n\n".join(sections)
+                         + "\n\n提示：单位信息可在列表中双击修改，或在弹窗里用「应用到全部文件」同步到同单位其他文件。",
                          parent=self)
             return
         output_text = self.batch_output_dir.get().strip()
