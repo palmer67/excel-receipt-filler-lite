@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import csv
+import sys
+import threading
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from openpyxl import Workbook, load_workbook
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from excel_entry import detail_batch, detail_workbook
+from excel_entry.workbooks import load_template
+
+ROOT = Path(__file__).resolve().parents[1]
+TEMPLATE_NAMES = ("养老缴费明细", "工伤缴费明细", "医保缴费明细", "生育缴费明细")
+
+
+def load_templates():
+    return [load_template(ROOT / "templates" / f"{name}.json") for name in TEMPLATE_NAMES]
+
+
+def template_map():
+    return {config["name"]: (config, path) for config, path in load_templates()}
+
+
+def _row(ws, row, values):
+    for column, value in values.items():
+        ws[f"{column}{row}"] = value
+
+
+def write_injury_source(path: Path, month=5, count=15, file_code="39BAC7E2E9E74755876E92336A4D4BB5",
+                        total_delta=Decimal("0"), with_total=True, insurance="企业养老[ ]工伤保险[ √]",
+                        kind="工伤保险"):
+    """按官方 GH 导出格式写一份养老/工伤源表（工伤列布局；A..O 列，表头 6、数据 8 起）。"""
+    ws = Workbook().active
+    ws.title = "Sheet1"
+    ws["A1"] = f"2026年{month:02d}月至2026年{month:02d}月社会保险缴费明细表"
+    ws["A2"] = f"文件检验码：{file_code}"
+    ws["A3"] = "此件真伪，可通扫描上方二维码进行校验"
+    ws["L3"] = "\n经办机构(签章)："
+    ws["A4"] = "社保编码：  202101062439"
+    ws["L4"] = "经办日期： 2026年06月12日"
+    ws["A5"] = "单位名称：  泉州市测试用品有限公司"
+    ws["L5"] = f"险种类型： {insurance}"
+    _row(ws, 6, {"A": "序号", "B": "居民身份证号码", "C": None, "D": "姓名", "E": "本期正常\n实缴月数",
+                 "F": "本期正常缴费基数", "G": "险种类型", "H": "缴费金额", "I": None,
+                 "J": "本期补缴\n月数", "K": "本期补缴基数", "L": "本期政策\n性月数",
+                 "M": "本期政策性基数", "N": "本期缴费\n月数合计", "O": "本期缴费基数合计"})
+    _row(ws, 7, {"H": "单位", "I": "个人"})
+    total_base = total_amount = Decimal("0")
+    for index in range(1, count + 1):
+        base = Decimal(5000 + index * 10)
+        amount = Decimal("11.72") + index
+        total_base += base
+        total_amount += amount
+        _row(ws, 7 + index, {"A": index, "B": f"35050019900101{index:04d}", "D": f"测试{index}",
+                             "E": 1, "F": base, "G": kind, "H": amount, "I": 0, "J": 0, "K": 0,
+                             "L": 0, "M": 0, "N": 1, "O": base})
+    if with_total:
+        _row(ws, 8 + count, {"A": "合计", "E": count, "F": total_base, "H": total_amount + total_delta,
+                             "I": 0, "J": 0, "K": 0, "L": 0, "M": 0, "N": count, "O": total_base})
+    ws[f"A{10 + count}"] = "缴费单位负责人：  泉州市测试用品有限公司"
+    wb = ws.parent
+    wb.save(path)
+    return {"rows": count, "base": total_base, "amount": total_amount}
+
+
+def write_medical_source(path: Path, month=5, count=13, total_delta=Decimal("0"),
+                         file_code_label="2026年06月03日", extra_period=None):
+    """按官方 GH 格式写一份医保源表（A..O 列，表头 6、数据 8 起）。"""
+    code = f"2026{month:02d}"
+    ws = Workbook().active
+    ws.title = "Sheet1"
+    ws["A1"] = "表:医保网上办事大厅"
+    ws["A4"] = " 单位编号：35050000000000322162"
+    ws["J4"] = "    单位名称：泉州市测试用品有限公司"
+    _row(ws, 6, {"B": "人员姓名", "D": "证件号码", "F": "人员类型", "G": "险种类型",
+                 "H": "\n费款所属\n期", "J": "账目年月", "K": "\n单位缴费基数",
+                 "L": "职工基本医疗保险缴费", "N": "缴费总金额", "O": "划拨金额"})
+    _row(ws, 7, {"L": "单位实缴金额", "M": "个人实缴金额"})
+    total_unit = total_personal = Decimal("0")
+    for index in range(1, count + 1):
+        unit = Decimal("100.00") + index
+        personal = Decimal("20.00") + index
+        period_value = extra_period if (extra_period and index == count) else code
+        _row(ws, 7 + index, {"A": index, "B": f"测试{index}", "D": f"35050019900101{index:04d}",
+                             "F": "职工在职", "G": " 职工基本医疗保", "H": period_value,
+                             "J": f"{code}-{code}", "K": 7000 + index, "L": unit, "M": personal,
+                             "N": unit + personal, "O": personal})
+        total_unit += unit
+        total_personal += personal
+    _row(ws, 8 + count, {"A": "合计：", "F": "职工在职", "L": total_unit,
+                         "M": total_personal, "N": total_unit + total_personal + total_delta,
+                         "O": total_personal})
+    ws[f"H{10 + count}"] = "第3页  共3页"
+    ws[f"B{11 + count}"] = "打印人:"
+    ws[f"L{12 + count}"] = f"打印日期:                 {file_code_label}"
+    ws.parent.save(path)
+    return {"rows": count, "amount": total_unit + total_personal}
+
+
+def write_maternity_source(path: Path, month=5, count=3):
+    code = f"2026{month:02d}"
+    ws = Workbook().active
+    ws.title = "Sheet1"
+    ws["A1"] = "表:医保网上办事大厅"
+    ws["A3"] = "单位编号：35050000000000322162                    单位名称：泉州市测试用品有限公司"
+    _row(ws, 4, {"B": "人员姓名", "D": "证件号码", "F": "人员类型", "G": "险种类型",
+                 "H": "\n费款所属\n期", "I": "账目年月", "J": "\n单位缴费基数",
+                 "K": "职工基本医疗保险缴费", "M": "缴费总金额", "N": "划拨金额"})
+    _row(ws, 5, {"K": "单位实缴金额", "L": "个人实缴金额"})
+    total = Decimal("0")
+    for index in range(1, count + 1):
+        unit = Decimal("22.17") + index
+        total += unit
+        _row(ws, 5 + index, {"A": index, "C": f"生育{index}", "E": f"35050019900101{index:04d}",
+                             "F": "职工在职", "G": " 生育保险", "H": code, "I": f"{code}-{code}",
+                             "J": 4433, "K": unit, "L": 0, "M": unit, "N": 0})
+    _row(ws, 6 + count, {"A": "合计：", "F": "职工在职", "K": total, "L": 0, "M": total, "N": 0})
+    ws[f"A{8 + count}"] = f"打印日期：          {code[:4]}年{month:02d}月05日"
+    ws.parent.save(path)
+    return {"rows": count, "amount": total}
+
+
+def test_template_keywords_and_auto_match():
+    templates = template_map()
+    assert detail_batch.template_keywords(templates["养老缴费明细"][0]) == ("养老",)
+    assert detail_batch.template_keywords(templates["工伤缴费明细"][0]) == ("工伤",)
+    assert detail_batch.template_keywords(templates["医保缴费明细"][0]) == ("医疗", "医保")
+    assert detail_batch.template_keywords(templates["生育缴费明细"][0]) == ("生育",)
+
+    ordered = load_templates()
+    for relative, expected in (("养老保险/焦点202605养老保险GH.xlsx", "养老缴费明细"),
+                               ("工伤保险/焦点202605工伤保险-GH.xlsx", "工伤缴费明细"),
+                               ("医疗保险/焦点202605医疗保险GH.xlsx", "医保缴费明细"),
+                               ("生育保险/焦点202605生育保险缴费明细GH.xlsx", "生育缴费明细"),
+                               ("2026/某公司医保明细.xlsx", "医保缴费明细")):
+        matched, reason = detail_batch.match_detail_template(relative, ordered)
+        assert matched is not None and matched[0]["name"] == expected and not reason
+    # 文件名关键词优先于上级文件夹
+    matched, _ = detail_batch.match_detail_template("养老保险/202605工伤补录.xlsx", ordered)
+    assert matched[0]["name"] == "工伤缴费明细"
+    assert detail_batch.match_detail_template("杂项/202605.xlsx", ordered)[0] is None
+    _, reason = detail_batch.match_detail_template("202605养老工伤合并.xlsx", ordered)
+    assert "同时命中多个模板" in reason
+
+
+def test_scan_injury_source_passes_and_extracts_meta(tmp_path):
+    config, template_path = template_map()["工伤缴费明细"]
+    source = tmp_path / "焦点202605工伤保险-GH.xlsx"
+    expected = write_injury_source(source)
+    item = detail_batch.scan_detail_file(source, "工伤保险/焦点202605工伤保险-GH.xlsx", config, template_path)
+    assert item.ok, item.errors
+    assert item.template_name == "工伤缴费明细"
+    assert item.period == "2026年05月至2026年05月" and item.period_code == "202605"
+    assert item.rows_count == expected["rows"] and item.pages == 2  # 14 + 1，尾页同页放合计
+    assert item.amount == f"{expected['amount']:,.2f}"
+    assert item.output_stem == "工伤缴费明细_202605"
+    assert item.meta["文件检验码"] == "39BAC7E2E9E74755876E92336A4D4BB5"
+    assert item.meta["社保编码"] == "202101062439"
+    assert item.meta["经办日期"] == "2026年06月12日"
+    assert item.meta["单位名称"] == "泉州市测试用品有限公司"
+    assert item.meta["险种类型"] == "企业养老[ ]工伤保险[√]"  # 源表 [ √] 规范为 [√]
+
+
+def test_scan_medical_and_maternity_extract_company_period_and_print_date(tmp_path):
+    templates = template_map()
+    medical_path = tmp_path / "焦点202605医疗保险GH.xlsx"
+    expected = write_medical_source(medical_path)
+    config, template_path = templates["医保缴费明细"]
+    medical = detail_batch.scan_detail_file(medical_path, "医疗保险/焦点202605医疗保险GH.xlsx", config, template_path)
+    assert medical.ok, medical.errors
+    assert medical.meta == {"单位编号": "35050000000000322162", "单位名称": "泉州市测试用品有限公司",
+                            "打印日期": "2026年06月03日"}
+    assert medical.period == "202605" and medical.period_code == "202605"
+    assert medical.rows_count == expected["rows"] and medical.pages == 2  # 12 + 1
+    assert medical.amount == f"{expected['amount']:,.2f}"
+
+    maternity_path = tmp_path / "焦点202605生育保险缴费明细GH.xlsx"
+    expected = write_maternity_source(maternity_path)
+    config, template_path = templates["生育缴费明细"]
+    maternity = detail_batch.scan_detail_file(maternity_path, "生育保险/焦点202605生育保险缴费明细GH.xlsx",
+                                              config, template_path)
+    assert maternity.ok, maternity.errors
+    assert maternity.meta["单位名称"] == "泉州市测试用品有限公司"
+    assert maternity.meta["打印日期"] == "2026年05月05日"
+    assert maternity.rows_count == 3 and maternity.pages == 1
+    assert maternity.amount == f"{expected['amount']:,.2f}"
+
+
+def test_scan_reports_total_mismatch_and_missing_total_row(tmp_path):
+    config, template_path = template_map()["工伤缴费明细"]
+    bad_total = tmp_path / "焦点202605工伤保险-GH.xlsx"
+    write_injury_source(bad_total, total_delta=Decimal("1.00"))
+    item = detail_batch.scan_detail_file(bad_total, "工伤保险/a.xlsx", config, template_path)
+    assert not item.ok
+    assert any("合计不一致" in error and "本期单位缴费金额" in error for error in item.errors)
+
+    no_total = tmp_path / "无合计.xlsx"
+    write_injury_source(no_total, with_total=False)
+    item = detail_batch.scan_detail_file(no_total, "工伤保险/b.xlsx", config, template_path)
+    assert not item.ok and any("未找到“合计”行" in error for error in item.errors)
+
+
+def test_scan_detects_wrong_template_period_and_missing_meta(tmp_path):
+    templates = template_map()
+    config, template_path = templates["工伤缴费明细"]
+    # 文件名月份 202606 但表内是 2026年05月
+    path = tmp_path / "焦点202606工伤保险-GH.xlsx"
+    write_injury_source(path, month=5)
+    item = detail_batch.scan_detail_file(path, "工伤保险/x.xlsx", config, template_path)
+    assert any("文件名里的月份 202606 与表内费款所属期 202605 不一致" in error for error in item.errors)
+
+    # 养老勾选写成工伤：险种类型不符
+    wrong_kind = tmp_path / "错险种.xlsx"
+    write_injury_source(wrong_kind, insurance="企业养老[ √]工伤保险[ ]")
+    item = detail_batch.scan_detail_file(wrong_kind, "工伤保险/x.xlsx", config, template_path)
+    assert any("险种类型不符" in error for error in item.errors)
+
+    # 缺少文件检验码（源表不写代码）
+    no_code = tmp_path / "焦点202605工伤保险无码.xlsx"
+    write_injury_source(no_code, file_code="")
+    item = detail_batch.scan_detail_file(no_code, "工伤保险/x.xlsx", config, template_path)
+    assert any("文件检验码" in error for error in item.errors)
+    # 医保：费款所属期出现两个月份
+    medical_path = tmp_path / "焦点202605医疗保险GH.xlsx"
+    write_medical_source(medical_path, extra_period="202606")
+    config, template_path = templates["医保缴费明细"]
+    item = detail_batch.scan_detail_file(medical_path, "医疗保险/m.xlsx", config, template_path)
+    assert any("费款所属期不一致" in error for error in item.errors)
+
+
+def test_scan_detects_sequence_gap(tmp_path):
+    config, template_path = template_map()["工伤缴费明细"]
+    source = tmp_path / "焦点202605工伤保险-GH.xlsx"
+    write_injury_source(source)
+    book = load_workbook(source)
+    book.active["A10"] = 99  # 第 3 行序号被改坏
+    book.save(source)
+    item = detail_batch.scan_detail_file(source, "工伤保险/x.xlsx", config, template_path)
+    assert any("序号不连续" in error for error in item.errors)
+
+
+def test_scan_batch_flags_duplicate_outputs_and_lists_files(tmp_path):
+    templates = load_templates()
+    root = tmp_path / "四险"
+    for folder in ("工伤保险", "医疗保险"):
+        (root / folder).mkdir(parents=True)
+    write_injury_source(root / "工伤保险" / "焦点202605工伤保险-GH.xlsx")
+    write_injury_source(root / "工伤保险" / "焦点202606工伤保险-GH.xlsx", month=6)
+    write_medical_source(root / "医疗保险" / "焦点202605医疗保险GH.xlsx")
+    (root / "工伤保险" / "~$焦点202605工伤保险-GH.xlsx").write_bytes(b"lock")
+    (root / "工伤保险" / "说明.txt").write_text("ignore", encoding="utf-8")
+
+    files = detail_batch.list_source_files(root, recursive=True)
+    assert [path.name for path in files] == ["焦点202605医疗保险GH.xlsx", "焦点202605工伤保险-GH.xlsx",
+                                             "焦点202606工伤保险-GH.xlsx"]
+    items = detail_batch.scan_batch(files, root, templates)
+    assert all(item.ok for item in items)
+    assert [item.template_name for item in items] == ["医保缴费明细", "工伤缴费明细", "工伤缴费明细"]
+    assert [item.period_code for item in items] == ["202605", "202605", "202606"]
+
+    # 两个不同子文件夹里同模板同月份：输出同名，全部标错
+    dup_root = tmp_path / "重复"
+    (dup_root / "A").mkdir(parents=True)
+    (dup_root / "B").mkdir(parents=True)
+    write_injury_source(dup_root / "A" / "焦点202605工伤保险-GH.xlsx")
+    write_injury_source(dup_root / "B" / "焦点202605工伤保险副本.xlsx")
+    dup_files = detail_batch.list_source_files(dup_root, recursive=True)
+    items = detail_batch.scan_batch(dup_files, dup_root, templates)
+    assert all(not item.ok and any("输出文件名重复" in error for error in item.errors) for item in items)
+    with pytest.raises(ValueError, match="未通过校验"):
+        detail_batch.export_batch_items(items, tmp_path / "out")
+
+
+def test_export_batch_items_writes_one_workbook_pdf_and_report(tmp_path, monkeypatch):
+    templates = load_templates()
+    root = tmp_path / "src"
+    (root / "工伤保险").mkdir(parents=True)
+    (root / "生育保险").mkdir(parents=True)
+    write_injury_source(root / "工伤保险" / "焦点202605工伤保险-GH.xlsx", count=13)
+    write_maternity_source(root / "生育保险" / "焦点202605生育保险缴费明细GH.xlsx")
+    files = detail_batch.list_source_files(root, recursive=True)
+    items = detail_batch.scan_batch(files, root, templates)
+
+    class FakeConverter:
+        def __init__(self):
+            self.exports = []
+
+        def open(self):
+            return self
+
+        def close(self):
+            pass
+
+        def export(self, xlsx, pdf):
+            self.exports.append((Path(xlsx), Path(pdf)))
+            Path(pdf).write_bytes(b"%PDF-1.4 synthetic")
+            return Path(pdf)
+
+    monkeypatch.setattr(detail_batch, "PdfConverter", FakeConverter)
+    monkeypatch.setattr(detail_workbook, "_validate_detail_pdf", lambda *args, **kwargs: None)
+    out = tmp_path / "out"
+    result = detail_batch.export_batch_items(items, out)
+
+    assert result["success"] == 2 and result["failed"] == 0 and result["total"] == 2
+    names = sorted(path.name for path in out.iterdir())
+    assert names == ["工伤缴费明细_202605.pdf", "工伤缴费明细_202605.xlsx", "批量导出核对表.csv",
+                     "生育缴费明细_202605.pdf", "生育缴费明细_202605.xlsx"]
+    # 生成的工作簿内容与元信息：工伤表头来自源表（经办日期/社保编码/单位名称），明细行 15 条
+    book = load_workbook(out / "工伤缴费明细_202605.xlsx")
+    sheet = book["第1页"]
+    assert sheet["A2"].value.endswith("2026年05月至2026年05月社会保险缴费明细表")
+    assert sheet["A3"].value == "文件检验码：39BAC7E2E9E74755876E92336A4D4BB5"
+    assert sheet["K7"].value.replace("\u2002", "").replace("\u2009", "") == "经办日期：2026年06月12日"
+    assert sheet["A8"].value == "单位名称：\u2009泉州市测试用品有限公司"
+    assert sheet["K8"].value.replace("\u2002", "").replace("\u2009", "") == "险种类型：企业养老[ ]工伤保险[√]"
+    assert sheet["C11"].value == "测试1" and sheet["B11"].value == "350500199001010001"
+    assert sheet["B24"].value == "合计" and float(sheet["G24"].value) == pytest.approx(
+        sum(float(Decimal("11.72") + i) for i in range(1, 14)))
+    assert float(sheet["H24"].value) == 0
+    book.close()
+    # 生育：姓名/证件号映射到列3/列5，个人实缴金额取列12
+    book = load_workbook(out / "生育缴费明细_202605.xlsx")
+    sheet = book["第1页"]
+    assert sheet["B6"].value == "生育1" and sheet["C6"].value == "350500199001010001"
+    assert float(sheet["J6"].value) == 0 and sheet["E3"].value.endswith("泉州市测试用品有限公司")
+    book.close()
+    # 核对表
+    with (out / "批量导出核对表.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 2 and {row["结果"] for row in rows} == {"成功"}
+    assert {row["模板"] for row in rows} == {"工伤缴费明细", "生育缴费明细"}
+    assert all(row["人数"] and row["页数"] and row["输出PDF"] for row in rows)
+
+
+def test_export_batch_refuses_existing_targets_and_handles_cancel(tmp_path, monkeypatch):
+    templates = load_templates()
+    source = tmp_path / "src" / "焦点202605工伤保险-GH.xlsx"
+    source.parent.mkdir(parents=True)
+    write_injury_source(source)
+    items = detail_batch.scan_batch([source], source.parent, templates)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "工伤缴费明细_202605.pdf").write_bytes(b"old")
+    with pytest.raises(ValueError, match="已有同名文件"):
+        detail_batch.export_batch_items(items, out)
+
+    empty = tmp_path / "empty"
+    cancel = threading.Event()
+    cancel.set()
+    result = detail_batch.export_batch_items(items, empty, cancel_event=cancel)
+    assert result["success"] == 0 and result["cancelled"] == 1 and result["failed"] == 0
+    assert not (empty / "工伤缴费明细_202605.xlsx").exists()
+    with (empty / "批量导出核对表.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["结果"] == "已取消"
+
+
+def test_paginate_rows_matches_official_split_rules():
+    injury, _ = template_map()["工伤缴费明细"]
+    medical, _ = template_map()["医保缴费明细"]
+    rows = [{} for _ in range(31)]
+    assert [len(chunk) for chunk in detail_workbook.paginate_rows(rows[:29], injury)] == [14, 15, 0]
+    assert [len(chunk) for chunk in detail_workbook.paginate_rows(rows[:27], injury)] == [14, 13]
+    assert [len(chunk) for chunk in detail_workbook.paginate_rows(rows[:31], injury)] == [14, 17, 0]
+    assert [len(chunk) for chunk in detail_workbook.paginate_rows(rows[:29], medical)] == [12, 13, 4]

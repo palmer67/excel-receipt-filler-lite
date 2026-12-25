@@ -50,27 +50,28 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Lite -DistributionRoo
 
 ```
 dist\资料转Excel精简版X.Y\资料转Excel离线版\
-├─ 资料转Excel离线版.exe      约 6.6 MB，启动器
-├─ _internal\                 运行库、Python、build-info.json（81 MB）
-│  └─ templates\              内置汇入/汇出模板
+├─ 资料转Excel离线版.exe      约 9.2 MB，启动器
+├─ _internal\                 运行库、Python、build-info.json
+│  ├─ templates\              内置汇入/汇出模板
+│  └─ assets\fonts\           内置官方原版字体 AdobeSongStd-Light.otf
 ├─ templates\                 业务模板（来自 portable_templates\，仓库不含；缺失时只有内置两套）
 ├─ licenses\                  第三方许可证
 └─ README.md
 ```
 
-整包约 **89 MB**，构成如下（实测）：
+整包约 **137 MB**，构成如下（实测）：
 
 | 部分 | 体积 | 说明 |
 | --- | --- | --- |
-| `资料转Excel离线版.exe` | 6.6 MB | 启动器 |
+| `资料转Excel离线版.exe` | 9.2 MB | 启动器 |
+| `pymupdf` | 37.3 MB | PDF 线宽归一、裁纸、叠图预览与 PDF 页数校验 |
 | `numpy` + `numpy.libs` | 26 MB | 数值计算，识别入口仍在用 |
-| `PIL` | 14 MB | 图片读取，模板校正与 PDF 渲染用 |
+| `assets` | 14.9 MB | 内置官方原版字体（AdobeSongStd-Light.otf） |
+| `PIL` | 13.6 MB | 图片读取，模板校正与 PDF 渲染用 |
 | `pypdfium2_raw` | 7.5 MB | PDF 渲染 |
-| `lxml` | 6.6 MB | openpyxl 依赖 |
-| Tcl/Tk + pywin32 | 6 MB | 界面与 WPS 调用 |
-| 其余 | 23 MB | 其他依赖 |
+| 其余 | 约 29 MB | Tcl/Tk、pywin32、openpyxl、python312.dll 等 |
 
-完整版是 774 MB，差出来的 685 MB 全是 PaddleOCR 运行时（`paddle` 353 MB、`cv2` 111 MB、`scipy` 70 MB 等）与两个模型（21 MB）。这部分只在图片与扫描件识别时用到，`-Lite` 直接不打包，同时减少单版本占用。
+完整版多出 PaddleOCR 运行时（`paddle` 353 MB、`cv2` 111 MB、`scipy` 70 MB 等）与两个模型（21 MB）。这部分只在图片与扫描件识别时用到，`-Lite` 直接不打包，同时减少单版本占用。
 
 ## 打包后核验
 

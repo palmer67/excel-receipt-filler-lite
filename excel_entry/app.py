@@ -15,6 +15,7 @@ from tkinter import filedialog, ttk
 
 from openpyxl import load_workbook
 
+from . import detail_batch
 from .domain import (DEFAULT_FILENAME_PATTERN, FILENAME_FIELDS, Record, Value, build_export_name,
                      direction_and_issues, money, record_dict, record_from_dict, save_json, unique_file)
 from .batch_manifest import build_batch_manifest
@@ -444,7 +445,8 @@ class App(tk.Tk):
         self.current_page = "fill"
         self.page_labels: dict[str, tk.Label] = {}
         self.page_underlines: dict[str, tk.Frame] = {}
-        for key, text in (("fill", "填写回单模板"), ("convert", "图片 / PDF 提取"), ("stamp", "PDF 叠图")):
+        for key, text in (("fill", "填写回单模板"), ("convert", "图片 / PDF 提取"), ("stamp", "PDF 叠图"),
+                          ("batch", "缴费明细批量")):
             holder = tk.Frame(header_inner, bg=HEADER_BG)
             holder.pack(side="left", padx=(0, 18))
             label = tk.Label(holder, text=text, bg=HEADER_BG, fg=MUTED,
@@ -466,6 +468,7 @@ class App(tk.Tk):
         self.page_host.pack(fill="both", expand=True)
         self.convert_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
         self.stamp_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
+        self.batch_detail_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
         self.fill_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
         self.fill_tab.pack(fill="both", expand=True)
         self.switch_page("fill")
@@ -492,6 +495,7 @@ class App(tk.Tk):
         Button(self.convert_tab, text="将选中页加入导出记录", command=self.pages_to_records,
                kind="secondary", bg=WINDOW_BG).pack(anchor="w", pady=8)
         self._build_stamp_tab()
+        self._build_batch_detail_tab()
         # 批次标题：只在有记录时出现，空表交给中间的空状态引导
         self.batch_area = tk.Frame(self.fill_tab, bg=WINDOW_BG)
         self.batch_name = tk.StringVar(value="开始填写回单")
@@ -901,6 +905,246 @@ class App(tk.Tk):
 
         self.run_job(work, complete)
 
+    def _build_batch_detail_tab(self):
+        """「缴费明细批量」页签：一个源 Excel 填成一份明细表（xlsx + PDF），先校验再导出。"""
+        self.batch_input_dir = tk.StringVar(value="")
+        self.batch_output_dir = tk.StringVar(value="")
+        self.batch_recursive = tk.BooleanVar(value=True)
+        self.batch_template_choice = tk.StringVar(value=detail_batch.AUTO_TEMPLATE)
+        self.batch_detail_summary = tk.StringVar(value="选择源文件夹后自动扫描校验；全部通过才会导出")
+        self.batch_items: list = []
+        self._batch_output_auto = True
+
+        tk.Label(self.batch_detail_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9),
+                 justify="left", anchor="w", wraplength=1040,
+                 text="把每个客户 Excel 各填成一份缴费明细表（xlsx + PDF），适合按月拆分的正式数据：按文件名 / 文件夹名"
+                      "自动识别养老、工伤、医保、生育模板（也可手动指定），从源表表头与页脚读取文件检验码、经办日期、"
+                      "社保编码、单位信息、打印日期等；导出前逐文件校验行数、序号、必填、合计与费款所属期，"
+                      "有问题的文件不会进入导出，完成后在输出目录生成《批量导出核对表.csv》。").pack(fill="x", pady=(0, 10))
+        dirs = tk.Frame(self.batch_detail_tab, bg=WINDOW_BG)
+        dirs.pack(fill="x", pady=(0, 6))
+        dirs.columnconfigure(1, weight=1)
+        tk.Label(dirs, text="源文件夹", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(row=0, column=0, sticky="w", pady=4)
+        Entry(dirs, textvariable=self.batch_input_dir, width=30, bg=WINDOW_BG).grid(
+            row=0, column=1, sticky="ew", padx=(10, 8), pady=4)
+        input_side = tk.Frame(dirs, bg=WINDOW_BG)
+        input_side.grid(row=0, column=2, sticky="w", pady=4)
+        Button(input_side, text="选文件夹…", command=self.choose_batch_input_dir, kind="secondary",
+               bg=WINDOW_BG, height=28).pack(side="left")
+        ttk.Checkbutton(input_side, text="包含子文件夹", variable=self.batch_recursive,
+                        command=self.on_batch_scan_option_change).pack(side="left", padx=(8, 0))
+        tk.Label(dirs, text="输出目录", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(row=1, column=0, sticky="w", pady=4)
+        Entry(dirs, textvariable=self.batch_output_dir, width=30, bg=WINDOW_BG).grid(
+            row=1, column=1, sticky="ew", padx=(10, 8), pady=4)
+        Button(dirs, text="选目录…", command=self.choose_batch_output_dir, kind="secondary",
+               bg=WINDOW_BG, height=28).grid(row=1, column=2, sticky="w", pady=4)
+
+        options = tk.Frame(self.batch_detail_tab, bg=WINDOW_BG)
+        options.pack(fill="x", pady=(4, 6))
+        tk.Label(options, text="匹配模板", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
+        self.batch_template_box = Combobox(options, textvariable=self.batch_template_choice, values=(),
+                                           width=20, bg=WINDOW_BG, state="readonly")
+        self.batch_template_box.pack(side="left", padx=(8, 8))
+        self.batch_template_box.bind("<<ComboboxSelected>>", lambda _event: self.on_batch_scan_option_change())
+        Button(options, text="重新扫描校验", command=self.scan_batch_detail, kind="secondary",
+               bg=WINDOW_BG, height=28).pack(side="left")
+        tk.Label(options, textvariable=self.batch_detail_summary, bg=WINDOW_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(12, 0))
+        self.refresh_batch_template_choices()
+
+        card = tk.Frame(self.batch_detail_tab, bg=PANEL_BG)
+        card.pack(fill="both", expand=True, pady=(0, 8))
+        columns = ("file", "template", "period", "rows", "amount", "pages", "status")
+        self.batch_tree = ttk.Treeview(card, columns=columns, show="headings", selectmode="browse")
+        for key, label, width, stretch in (
+                ("file", "源文件", 300, True), ("template", "模板", 100, False),
+                ("period", "费款所属期", 190, False), ("rows", "人数", 55, False),
+                ("amount", "合计金额", 95, False), ("pages", "页数", 50, False),
+                ("status", "校验结果", 340, True)):
+            self.batch_tree.heading(key, text=label)
+            self.batch_tree.column(key, width=width, minwidth=40, stretch=stretch,
+                                   anchor="w" if key in ("file", "status") else "center")
+        scroll_y = ttk.Scrollbar(card, orient="vertical", command=self.batch_tree.yview)
+        self.batch_tree.configure(yscrollcommand=scroll_y.set)
+        self.batch_tree.pack(side="left", fill="both", expand=True, padx=(1, 0), pady=1)
+        scroll_y.pack(side="right", fill="y")
+        self.batch_tree.tag_configure("bad", foreground=DANGER_TEXT)
+        self.batch_tree.tag_configure("ok", foreground=TEXT)
+        self.batch_tree.tag_configure("muted", foreground=WARNING_TEXT)
+
+        actions = tk.Frame(self.batch_detail_tab, bg=WINDOW_BG)
+        actions.pack(fill="x")
+        Button(actions, text="开始批量导出", command=self.run_batch_export, kind="primary",
+               bg=WINDOW_BG, height=32).pack(side="left")
+        tk.Label(actions, text="一个源文件对应一份明细表；输出目录不能与源文件夹相同，源文件不会被修改",
+                 bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 0))
+
+    def detail_batch_templates(self):
+        return [(config, path) for config, path in self.templates
+                if isinstance(config, dict) and config.get("kind") == "detail"]
+
+    def refresh_batch_template_choices(self):
+        if not hasattr(self, "batch_template_box"):
+            return
+        names = [detail_batch.AUTO_TEMPLATE] + [str(config.get("name") or "")
+                                                for config, _ in self.detail_batch_templates()]
+        self.batch_template_box["values"] = names
+        if self.batch_template_choice.get() not in names:
+            self.batch_template_choice.set(detail_batch.AUTO_TEMPLATE)
+
+    def choose_batch_input_dir(self):
+        directory = filedialog.askdirectory(parent=self, title="选择包含客户 Excel 的源文件夹")
+        if not directory:
+            return
+        folder = Path(directory).resolve()
+        self.batch_input_dir.set(str(folder))
+        if self._batch_output_auto or not self.batch_output_dir.get().strip():
+            default = folder.parent / f"明细表导出_{folder.name}"
+            if default.exists():
+                default = folder.parent / f"明细表导出_{folder.name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            self.batch_output_dir.set(str(default))
+            self._batch_output_auto = True
+        self.scan_batch_detail()
+
+    def choose_batch_output_dir(self):
+        directory = filedialog.askdirectory(parent=self, title="选择明细表输出目录")
+        if directory:
+            self.batch_output_dir.set(str(Path(directory).resolve()))
+            self._batch_output_auto = False
+
+    def on_batch_scan_option_change(self):
+        if self.batch_input_dir.get().strip():
+            self.scan_batch_detail()
+
+    def scan_batch_detail(self):
+        if self.busy:
+            return
+        folder_text = self.batch_input_dir.get().strip()
+        if not folder_text:
+            show_warning("请选择源文件夹", "请先选择包含客户 Excel 的源文件夹。", parent=self)
+            return
+        folder = Path(folder_text)
+        if not folder.is_dir():
+            show_warning("源文件夹不存在", f"找不到文件夹：\n{folder}", parent=self)
+            return
+        templates = [(deepcopy(config), path) for config, path in self.detail_batch_templates()]
+        if not templates:
+            show_warning("没有明细模板", "当前没有可用的缴费明细模板（养老 / 工伤 / 医保 / 生育）。", parent=self)
+            return
+        names = [str(config.get("name") or "") for config, _ in templates]
+        choice = self.batch_template_choice.get()
+        if choice not in names:
+            choice = detail_batch.AUTO_TEMPLATE
+        recursive = bool(self.batch_recursive.get())
+        exclude = None
+        output_text = self.batch_output_dir.get().strip()
+        if output_text:
+            try:
+                exclude = Path(output_text).resolve()
+            except OSError:
+                exclude = None
+        self.batch_detail_summary.set("正在扫描校验…")
+
+        def work(progress):
+            files = detail_batch.list_source_files(folder, recursive=recursive, exclude=exclude)
+            items = detail_batch.scan_batch(files, folder, templates, template_name=choice, progress=progress)
+            return items
+
+        def complete(items):
+            self.batch_items = items
+            self.populate_batch_tree()
+            ok = sum(1 for item in items if item.ok)
+            bad = len(items) - ok
+            if not items:
+                text = "源文件夹里没有 xlsx / xlsm 文件（Excel/WPS 的 ~$ 锁文件已自动跳过）"
+            else:
+                text = f"共 {len(items)} 个文件：通过 {ok}，需处理 {bad}"
+                text += ("（修正源文件后重新扫描；有问题的文件不会导出）" if bad
+                         else f"；预计输出 {ok} 份明细表")
+            self.batch_detail_summary.set(text)
+            self.status.set(f"批量明细扫描完成：{text}")
+
+        self.run_job(work, complete)
+
+    def populate_batch_tree(self):
+        tree = self.batch_tree
+        tree.delete(*tree.get_children())
+        for item in self.batch_items:
+            tree.insert("", "end", values=(
+                item.relative, item.template_name or "—", item.period or "—",
+                item.rows_count if item.rows_count else "", item.amount,
+                item.pages if item.pages else "", item.status_text),
+                tags=("ok",) if item.ok else ("bad",))
+
+    def run_batch_export(self):
+        if not self.editable():
+            return
+        items = list(self.batch_items)
+        if not items:
+            show_warning("还没有扫描结果", "请先选择源文件夹并完成扫描校验。", parent=self)
+            return
+        invalid = [item for item in items if item.errors]
+        if invalid:
+            lines = "\n".join(f"{item.relative}：{item.errors[0]}" for item in invalid[:8])
+            if len(invalid) > 8:
+                lines += f"\n… 另有 {len(invalid) - 8} 个文件"
+            show_warning("存在未通过校验的文件",
+                         f"有 {len(invalid)} 个文件未通过校验，本批不会导出。\n请先修正源文件后重新扫描：\n\n{lines}",
+                         parent=self)
+            return
+        output_text = self.batch_output_dir.get().strip()
+        if not output_text:
+            show_warning("请选择输出目录", "请先选择明细表的输出目录。", parent=self)
+            return
+        output = Path(output_text)
+        source = Path(self.batch_input_dir.get().strip() or ".")
+        try:
+            output = output.resolve()
+            if output == source.resolve():
+                show_warning("输出目录无效", "输出目录不能与源文件夹相同，请另选一个目录。", parent=self)
+                return
+        except OSError:
+            pass
+
+        def work(progress):
+            return detail_batch.export_batch_items(items, output, progress=progress,
+                                                    cancel_event=self.cancel_event)
+
+        def complete(result):
+            by_source = {entry["relative"]: entry for entry in result["results"]}
+            tree = self.batch_tree
+            for row_id, item in zip(tree.get_children(), items):
+                entry = by_source.get(item.relative)
+                if entry is None:
+                    continue
+                if entry["status"] == "成功":
+                    label, tag = f"已导出（{entry['pages']} 页）", "ok"
+                elif entry["status"] == "已取消":
+                    label, tag = "已取消", "muted"
+                else:
+                    label, tag = f"{entry['status']}：{entry['reason']}", "bad"
+                tree.set(row_id, "status", label)
+                tree.item(row_id, tags=(tag,))
+            self.batch_detail_summary.set(f"导出完成：成功 {result['success']}，失败 {result['failed']}，"
+                                   f"已取消 {result['cancelled']}（共 {result['total']} 份）")
+            self.status.set(f"批量明细导出：成功 {result['success']}；失败 {result['failed']}；"
+                            f"已取消 {result['cancelled']}。输出：{result['directory']}")
+            message = (f"批量导出成功 {result['success']} 份，失败 {result['failed']} 份"
+                       + (f"，已取消 {result['cancelled']} 份" if result["cancelled"] else "")
+                       + f"。\n输出目录：{result['directory']}\n核对表：{Path(result['report']).name}")
+            failures = [entry for entry in result["results"] if entry["status"] != "成功"]
+            if failures:
+                message += "\n\n未成功项：\n" + "\n".join(
+                    f"{entry['template']} {entry['period']}：{entry['status']} {entry['reason']}".strip()
+                    for entry in failures[:8])
+                if len(failures) > 8:
+                    message += f"\n… 另有 {len(failures) - 8} 份"
+                show_warning("批量导出结果", message, parent=self)
+            else:
+                show_info("批量导出结果", message, parent=self)
+
+        self.run_job(work, complete)
+
     def hover_page(self, key, entering):
         """页签悬停：非当前页从弱化转为正文色。"""
         if key == self.current_page:
@@ -916,9 +1160,9 @@ class App(tk.Tk):
                             font=(FONT_FAMILY, 10, "bold" if active else "normal"))
             self.page_underlines[name].configure(bg=ACCENT if active else HEADER_BG)
         for name, frame in (("fill", self.fill_tab), ("convert", self.convert_tab),
-                            ("stamp", self.stamp_tab)):
+                            ("stamp", self.stamp_tab), ("batch", self.batch_detail_tab)):
             if name == key:
-                if name in ("convert", "stamp"):
+                if name in ("convert", "stamp", "batch"):
                     frame.pack(fill="both", expand=True, padx=16, pady=(14, 10))
                 else:
                     frame.pack(fill="both", expand=True)
@@ -1675,6 +1919,7 @@ class App(tk.Tk):
         else:
             self.template_index = -1
         self.refresh_empty_template_selector()
+        self.refresh_batch_template_choices()
         self.refresh_records()
 
     def reload_templates(self):

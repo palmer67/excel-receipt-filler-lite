@@ -105,7 +105,7 @@ def compute_totals(rows: list[dict], config: dict) -> dict[str, Decimal | None]:
     return totals
 
 
-def _summary_amount(totals: dict[str, Decimal | None], config: dict) -> Decimal:
+def summary_amount(totals: dict[str, Decimal | None], config: dict) -> Decimal:
     detail = config.get("detail") or {}
     preferred_summary = detail.get("summary_field")
     if preferred_summary and preferred_summary in totals:
@@ -117,6 +117,44 @@ def _summary_amount(totals: dict[str, Decimal | None], config: dict) -> Decimal:
     if fields:
         return totals.get(fields[-1]) or Decimal("0.00")
     return Decimal("0.00")
+
+
+def paginate_rows(rows: list[dict], config: dict) -> list[list[dict]]:
+    """按模板分页配置把明细行切成每页一组（与 build_detail_workbook 的写入分页一致）。
+
+    首页最多 rows_per_page 条；续页每页 next_rows_per_page 条（首页续页可不同）；
+    尾页最多 tail_rows_per_page 条（缺省为续页容量）。续页剩余 tail+1..next 条时
+    数据排满当前页、不写合计，另起一页空数据页只放合计与签名。
+    """
+    detail = config.get("detail") or {}
+    per_page = int(detail.get("rows_per_page", 0))
+    if not per_page:
+        raise ValueError("明细表模板缺少 detail.rows_per_page")
+    next_per_page = int(detail.get("next_rows_per_page") or per_page)
+    tail_per_page = int(detail.get("tail_rows_per_page") or next_per_page)
+    chunks: list[list[dict]] = []
+    position = 0
+    while position < len(rows) or not chunks:
+        left = len(rows) - position
+        first_page = not chunks
+        if first_page:
+            take = min(per_page, left)          # 首页（最多 per_page 条）
+        elif left > next_per_page:
+            take = next_per_page                # 还剩超过一页：续页排满
+        elif left <= tail_per_page:
+            take = left                         # 尾页（数据 + 合计 + 签名同页放得下）
+        else:
+            # tail < left <= next：数据排满当前续页但不写合计/签名，
+            # 合计/签名另起一页（续页表头格式 + 空数据区 + 合计 + 签名）
+            take = left
+        chunk = rows[position:position + take]
+        chunks.append(chunk)
+        position += len(chunk)
+        if (not first_page and position == len(rows)
+                and tail_per_page < len(chunk) <= next_per_page):
+            chunks.append([])
+            break
+    return chunks
 
 
 def _write_value(cell, value):
@@ -247,28 +285,7 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
         if next_sheet is not None:
             bounds[next_name] = _print_bounds(next_sheet)
 
-        chunks = []
-        position = 0
-        while position < len(rows) or not chunks:
-            left = len(rows) - position
-            first_page = not chunks
-            if first_page:
-                take = min(per_page, left)          # 首页（最多 per_page 条）
-            elif left > next_per_page:
-                take = next_per_page                # 还剩超过一页：续页排满
-            elif left <= tail_per_page:
-                take = left                         # 尾页（数据 + 合计 + 签名同页放得下）
-            else:
-                # tail < left <= next：数据排满当前续页但不写合计/签名，
-                # 合计/签名另起一页（续页表头格式 + 空数据区 + 合计 + 签名）
-                take = left
-            chunk = rows[position:position + take]
-            chunks.append(chunk)
-            position += len(chunk)
-            if (not first_page and position == len(rows)
-                    and tail_per_page < len(chunk) <= next_per_page):
-                chunks.append([])
-                break
+        chunks = paginate_rows(rows, config)
         page_count = len(chunks)
         pages = [first_sheet]
         for index in range(1, page_count):
@@ -376,7 +393,7 @@ def build_detail_workbook(rows: list[dict], config: dict, template_path, destina
         "rows": len(rows),
         "pages": page_count,
         "totals": {field: (f"{value:,.2f}" if value is not None else "") for field, value in totals.items()},
-        "amount": f"{_summary_amount(totals, config):,.2f}",
+        "amount": f"{summary_amount(totals, config):,.2f}",
     }
 
 
@@ -394,6 +411,16 @@ def _validate_detail_pdf(pdf_path: Path, expected_pages: int):
         doc.close()
 
 
+def finalize_detail_pdf(pdf_path, expected_pages: int, page_size: dict | None = None):
+    """校验 PDF 页数，并把表格线统一成 0.5pt、按模板裁纸；页数不符抛 ValueError。"""
+    pdf_path = Path(pdf_path)
+    _validate_detail_pdf(pdf_path, expected_pages)
+    normalize_hairline_strokes(pdf_path)
+    if isinstance(page_size, dict):
+        trim_pdf_pages(pdf_path, page_size.get("width_pt"), page_size.get("height_pt"))
+    return pdf_path
+
+
 def _convert_with_check(xlsx_path: Path, pdf_desired: Path, expected_pages: int,
                         page_size: dict | None = None) -> Path:
     # WPS 首次读取新写出的工作簿偶发列宽缩放异常，转换后校验页数/页面尺寸再重试。
@@ -401,11 +428,7 @@ def _convert_with_check(xlsx_path: Path, pdf_desired: Path, expected_pages: int,
     for _ in range(3):
         pdf_path = convert_excel_to_pdf(xlsx_path, pdf_desired)
         try:
-            _validate_detail_pdf(pdf_path, expected_pages)
-            normalize_hairline_strokes(pdf_path)
-            if isinstance(page_size, dict):
-                trim_pdf_pages(pdf_path, page_size.get("width_pt"), page_size.get("height_pt"))
-            return pdf_path
+            return finalize_detail_pdf(pdf_path, expected_pages, page_size)
         except ValueError as exc:
             last_error = exc
             Path(pdf_path).unlink(missing_ok=True)

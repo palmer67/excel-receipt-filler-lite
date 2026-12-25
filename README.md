@@ -4,7 +4,7 @@
 
 **Windows 便携版，日常运行完全离线，客户资料不出本机。**
 
-> **本仓库是精简版**：不打包 OCR 运行时与模型，体积 **89 MB**（完整版 774 MB）。
+> **本仓库是精简版**：不打包 OCR 运行时与模型，体积 **约 137 MB**（完整版含 OCR 运行时，体积约 800 MB）。
 > 图片与扫描件提取请用[完整版](https://github.com/palmer67/excel-receipt-filler)。**带文字层的 PDF 两者都支持。**
 
 <p align="center">
@@ -14,7 +14,7 @@
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-114%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-139%20passed-brightgreen">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
 
@@ -39,6 +39,7 @@ IPO 咨询项目里，一个批次常要出几十到上百份银行回单。手�
 | --- | --- |
 | 批量套版 | 一条 Excel 明细 → 每条一个回单文件，命名规则可配 |
 | 明细表整批导出 | 多条数据整批套进一份多页明细表模板（医保/生育 12 列、养老/工伤 14 列《社会保险缴费明细表》），自动分页、重算合计、尾页合计与签名 |
+| 缴费明细批量（按文件） | 一个源 Excel 导出一份缴费明细表（xlsx + PDF）：选文件夹自动按文件名/文件夹名匹配养老、工伤、医保、生育模板（可手动指定），从源表读取文件检验码、经办日期、单位信息、打印日期、缴费期间、险种类型；导出前逐文件校验行数、序号、必填、合计、险种类型、费款所属期与元信息，全部通过才导出，并生成《批量导出核对表.csv》 |
 | 字段对应 | 模板字段绑定到「数据列 / 本批公共值 / 固定值」，每批配一次 |
 | 方向推导 | 按转入、转出金额自动判断汇入汇出，付款人与收款人整组互换 |
 | 逐条核对 | 点开一条记录，来源单元格与原值在该行下方展开；改的是输出，不动源文件 |
@@ -54,8 +55,8 @@ IPO 咨询项目里，一个批次常要出几十到上百份银行回单。手�
 
 | 项目 | 精简版（本仓库） | [完整版](https://github.com/palmer67/excel-receipt-filler) |
 | --- | --- | --- |
-| 打包体积 | **89 MB** | 774 MB |
-| EXE | 6.6 MB | 53 MB |
+| 打包体积 | **约 137 MB** | 约 800 MB |
+| EXE | 9.2 MB | 53 MB |
 | Excel 填充主流程 | 支持 | 支持 |
 | 带文字层 PDF 提取 | 支持 | 支持 |
 | 图片 / 扫描件识别 | 不支持 | 支持 |
@@ -65,7 +66,7 @@ IPO 咨询项目里，一个批次常要出几十到上百份银行回单。手�
 
 ### 直接运行发行版
 
-仓库不含打包产物——精简版每个包约 **89 MB**（完整版约 774 MB，差别全在 PaddleOCR 运行时）。可自行构建（见 [docs/build.md](docs/build.md)），或使用团队内部发布的压缩包。
+仓库不含打包产物——精简版每个包约 **137 MB**（含 PyMuPDF 37 MB 与内置字体 15 MB；完整版约 800 MB，差别主要是 PaddleOCR 运行时）。可自行构建（见 [docs/build.md](docs/build.md)），或使用团队内部发布的压缩包。
 
 运行要求：Windows 10/11 64 位；导出 PDF 需预装并注册 WPS 表格或 Microsoft Excel（优先 WPS）。
 
@@ -93,6 +94,8 @@ python run_app.py
   ↓ 批量导出              每条一个 XLSX，可选转 PDF
 批次清单（成功/失败/跳过、失败原因、来源行号、金额合计）
 ```
+
+正式数据按险种 / 月份拆成多个源文件时（如 `养老保险/`、`工伤保险/` 等 4 个文件夹各 7 个月，共 28 个 xlsx），用顶栏「缴费明细批量」页签：选源文件夹 → 自动扫描并在表格列出每个文件匹配的模板、费款所属期、人数、合计金额、页数与校验结果 → 全部通过后点「开始批量导出」。一个源文件生成一份 `<模板名>_<YYYYMM>.xlsx / .pdf`（如 `工伤缴费明细_202605.pdf`），并在输出目录写《批量导出核对表.csv》；有问题的文件标红且整批不导出，修正源文件后重新扫描即可。
 
 详细操作与界面说明见 [docs/使用手册.md](docs/使用手册.md)。
 
@@ -158,13 +161,14 @@ excel_entry/          主程序
   pdf_export.py       WPS / Excel COM 转 PDF
   pdf_stamp.py        批量给 PDF 叠透明图片（新建模/叠指定页）
   detail_workbook.py  明细表整批分页套版引擎
+  detail_batch.py     缴费明细按文件批量校验与导出（缴费明细批量页签）
   batch_manifest.py   批次清单
   editors.py          模板校正窗口
   theme.py            配色、圆角与尺寸 token（浅色）
   ui_kit.py           自绘控件：按钮、菜单、下拉框
   record_table.py     自绘明细表与行内核对区
   runtime.py          离线运行、路径解析、OCR 能力判断
-tests/                114 项自动化测试
+tests/                139 项自动化测试
 tools/                模板生成脚本（医保/生育、养老/工伤）与开发辅助脚本
 templates/            内置汇入/汇出模板与医保/生育/养老/工伤四套明细模板
 examples/demo/        虚构公司的示例模板与数据

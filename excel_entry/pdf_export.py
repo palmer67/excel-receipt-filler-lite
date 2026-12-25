@@ -130,72 +130,115 @@ def trim_pdf_pages(pdf_path, width_pt=None, height_pt=None) -> bool:
             document.close()
 
 
+class PdfConverter:
+    """可复用的 WPS 表格（或 Microsoft Excel）COM 会话：启动一次，逐份转 PDF。
+
+    批量导出几十份明细表时，每份都 DispatchEx / Quit 既慢（约 3 秒/份）又容易卡在
+    Quit（实测连续转 14 份后第 15 份卡住 15 分钟）；复用同一个实例逐份
+    Open → ExportAsFixedFormat → Close，约 0.3 秒/份，收尾统一 Quit。
+    """
+
+    def __init__(self):
+        self._application = None
+        self._pythoncom = None
+        self._initialized = False
+
+    def open(self):
+        # 模板用官方原版字体 Adobe 宋体 Std L（STSong-Light）；先确保随包内置的字体
+        # 已装进当前用户，WPS 新起的进程才能按原版字体排版导出。
+        from .fonts import ensure_bundled_font
+        ensure_bundled_font()
+        try:
+            import pythoncom
+            import win32com.client
+        except ImportError as exc:
+            raise RuntimeError("PDF 转换需要 pywin32，以及本机预装并注册 WPS 表格") from exc
+        self._pythoncom = pythoncom
+        pythoncom.CoInitialize()
+        self._initialized = True
+        dispatch_errors = []
+        application = None
+        # 优先 WPS 表格（既有路径）；本机未装 WPS 时回退到已注册的 Microsoft Excel。
+        for prog_id in ("ket.Application", "Excel.Application"):
+            try:
+                application = win32com.client.DispatchEx(prog_id)
+                break
+            except Exception as exc:
+                dispatch_errors.append(exc)
+        if application is None:
+            self.close()
+            raise RuntimeError("PDF 转换需要本机预装并注册 WPS 表格或 Microsoft Excel") from dispatch_errors[-1]
+        self._application = application
+        application.Visible = False
+        application.DisplayAlerts = False
+        application.AskToUpdateLinks = False
+        return self
+
+    def export(self, xlsx_path: Path, pdf_path: Path):
+        if self._application is None:
+            self.open()
+        xlsx_path, pdf_path = Path(xlsx_path), Path(pdf_path)
+        if not xlsx_path.is_file():
+            raise FileNotFoundError(f"待转换的 XLSX 不存在：{xlsx_path}")
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix="excel_entry_pdf_", dir=pdf_path.parent))
+        try:
+            working_copy = temporary / xlsx_path.name
+            temporary_pdf = temporary / "result.pdf"
+            shutil.copy2(xlsx_path, working_copy)
+            document = None
+            try:
+                document = self._application.Workbooks.Open(
+                    str(working_copy), UpdateLinks=0, ReadOnly=True, AddToMru=False)
+                document.ExportAsFixedFormat(0, str(temporary_pdf))
+                if not temporary_pdf.is_file() or temporary_pdf.stat().st_size == 0:
+                    raise RuntimeError("Excel/WPS 未生成有效 PDF")
+                index = 1
+                while True:
+                    candidate = pdf_path if index == 1 else pdf_path.with_name(
+                        f"{pdf_path.stem}_{index}{pdf_path.suffix}")
+                    try:
+                        with candidate.open("xb") as destination, temporary_pdf.open("rb") as source:
+                            shutil.copyfileobj(source, destination)
+                        return candidate
+                    except FileExistsError:
+                        index += 1
+                    except Exception:
+                        candidate.unlink(missing_ok=True)
+                        raise
+            finally:
+                if document is not None:
+                    try:
+                        document.Close(SaveChanges=False)
+                    except Exception:
+                        pass
+        finally:
+            # WPS 可能短暂占用临时文件；清理失败不影响已生成的 PDF
+            shutil.rmtree(temporary, ignore_errors=True)
+
+    def close(self):
+        application, self._application = self._application, None
+        if application is not None:
+            try:
+                application.Quit()
+            except Exception:
+                pass
+        if self._initialized and self._pythoncom is not None:
+            try:
+                self._pythoncom.CoUninitialize()
+            except Exception:
+                pass
+            self._initialized = False
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
 def convert_excel_to_pdf(xlsx_path: Path, pdf_path: Path):
     """Export a local XLSX copy through WPS Spreadsheets COM automation."""
-    # 模板用了官方原版字体 Adobe 宋体 Std L（STSong-Light）；先确保随包内置的字体
-    # 已装进当前用户，WPS 新起的进程才能按原版字体排版导出。
-    from .fonts import ensure_bundled_font
-    ensure_bundled_font()
-    try:
-        import pythoncom
-        import win32com.client
-    except ImportError as exc:
-        raise RuntimeError("PDF 转换需要 pywin32，以及本机预装并注册 WPS 表格") from exc
-
-    xlsx_path, pdf_path = Path(xlsx_path), Path(pdf_path)
-    if not xlsx_path.is_file():
-        raise FileNotFoundError(f"待转换的 XLSX 不存在：{xlsx_path}")
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="excel_entry_pdf_", dir=pdf_path.parent) as temporary:
-        working_copy = Path(temporary) / xlsx_path.name
-        temporary_pdf = Path(temporary) / "result.pdf"
-        shutil.copy2(xlsx_path, working_copy)
-
-        initialized = False
-        application = document = None
-        try:
-            pythoncom.CoInitialize()
-            initialized = True
-            # 优先 WPS 表格（既有路径）；本机未装 WPS 时回退到已注册的 Microsoft Excel。
-            dispatch_errors = []
-            for prog_id in ("ket.Application", "Excel.Application"):
-                try:
-                    application = win32com.client.DispatchEx(prog_id)
-                    break
-                except Exception as exc:
-                    dispatch_errors.append(exc)
-            if application is None:
-                raise RuntimeError("PDF 转换需要本机预装并注册 WPS 表格或 Microsoft Excel") from dispatch_errors[-1]
-            application.Visible = False
-            application.DisplayAlerts = False
-            application.AskToUpdateLinks = False
-            document = application.Workbooks.Open(str(working_copy), UpdateLinks=0, ReadOnly=True, AddToMru=False)
-            document.ExportAsFixedFormat(0, str(temporary_pdf))
-            if not temporary_pdf.is_file() or temporary_pdf.stat().st_size == 0:
-                raise RuntimeError("Excel/WPS 未生成有效 PDF")
-
-            index = 1
-            while True:
-                candidate = pdf_path if index == 1 else pdf_path.with_name(f"{pdf_path.stem}_{index}{pdf_path.suffix}")
-                try:
-                    with candidate.open("xb") as destination, temporary_pdf.open("rb") as source:
-                        shutil.copyfileobj(source, destination)
-                    return candidate
-                except FileExistsError:
-                    index += 1
-                except Exception:
-                    candidate.unlink(missing_ok=True)
-                    raise
-        finally:
-            if document is not None:
-                try:
-                    document.Close(SaveChanges=False)
-                except Exception:
-                    pass
-            if application is not None:
-                try:
-                    application.Quit()
-                except Exception:
-                    pass
-            if initialized:
-                pythoncom.CoUninitialize()
+    with PdfConverter() as converter:
+        return converter.export(xlsx_path, pdf_path)
