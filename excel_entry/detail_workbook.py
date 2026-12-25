@@ -24,7 +24,10 @@ from .domain import mapped_values, unique_file
 from .pdf_export import convert_excel_to_pdf, normalize_hairline_strokes, trim_pdf_pages
 from .workbooks import fit_font_size
 
-MONEY_FORMAT_HINT = ("0.00", "#,##0")
+# 数字格式里含这些标记的单元格按数值写入（openpyxl 直接写 Decimal），其余按文本：
+# "0" 覆盖整数列（月数/人数/基数，显示为整数），"#,##0" 覆盖金额列（0.00"  "、
+# #,##0.00 等，去掉千分位后是 0.00"  " 也含 "0"）。文本占位 @ 的格式不含这些标记。
+MONEY_FORMAT_HINT = ("0", "#,##0")
 FILE_CHECK_CODE_FIELD = "文件检验码"
 
 

@@ -554,9 +554,9 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert first["A11"].value == "1" and first["A24"].value == "14"
     assert not any(cell.value and ("或访问" in str(cell.value) or "zwfw.rst.fujian.gov.cn" in str(cell.value))
                    for row in first.iter_rows() for cell in row)
-    # 本期正常缴费基数 E 列按金额格式写入：整数也带两位小数（4000 → 4000.00），且存为数值而非文本
-    assert first["E11"].number_format == "0.00" and float(first["E11"].value) == 4000.0
-    assert not isinstance(first["E11"].value, str) and first["E14"].number_format == "0.00"
+    # 本期正常缴费基数 E 列按整数格式写入（不显示小数，原版官方 PDF 为整数），且存为数值而非文本
+    assert first["E11"].number_format == "0" and float(first["E11"].value) == 4000.0
+    assert not isinstance(first["E11"].value, str) and first["E14"].number_format == "0"
     assert "合计" not in {cell.value for row in first.iter_rows() for cell in row}
     assert first["A26"].value is None and first["A27"].value is None
     assert first.print_area.split("!")[-1].replace("$", "") == "A1:N24"
@@ -573,8 +573,8 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert last["B21"].value == "合计"
     assert float(last["G21"].value) == 240.0 and float(last["H21"].value) == 120.0
     assert float(last["N21"].value) == 96000.0 and float(last["M21"].value) == 24.0
-    # 合计行的本期正常缴费基数同样按两位小数显示（不再把 96000 显示成整数）
-    assert last["E21"].number_format == "0.00" and float(last["E21"].value) == 96000.0
+    # 合计行的本期正常缴费基数同样按整数格式显示（不显示小数）
+    assert last["E21"].number_format == "0" and float(last["E21"].value) == 96000.0
     # 尾页字段：meta_aliases 把「单位名称」复制到三个签名格
     assert last["A22"].value == "缴费单位负责人：\u2009\u2009合成公司"
     assert last["J22"].value == "经办人：  合成公司"
@@ -588,6 +588,10 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert "&amp;P" in sheet_xml and "&amp;N" in sheet_xml
     assert 'Arial,Bold"&amp;P' in sheet_xml and 'Arial,Bold"&amp;N' in sheet_xml
     assert '宋体,Regular"' in sheet_xml
+    # 页脚间距按官方实测排布：第后 3 空格、数字后 3 空格+thin+hair、页与共之间 1 空格、
+    # 共后 3 空格、末数字后 3 空格（第后到数字、数字到页等间距对齐官方 YD PDF）
+    assert '第   &amp;"Arial,Bold"&amp;P&amp;"宋体,Regular"   \u2009\u200a页 共   ' in sheet_xml
+    assert '&amp;"Arial,Bold"&amp;N&amp;"宋体,Regular"   页' in sheet_xml
     book.close()
 
 
@@ -706,10 +710,10 @@ def test_social_template_header_layout_fonts_and_borders_match_official():
         # 续页保持原对齐：经办机构居中、社保编码/经办日期 top（落点与官方续页一致）
         assert nxt["K5"].alignment.vertical == "center"
         assert nxt["A7"].alignment.vertical == "top" and nxt["K7"].alignment.vertical == "top"
-        # 本期正常缴费基数（E 列）数据与合计行都用 0.00 两位小数格式
+        # 本期正常缴费基数（E 列）数据与合计行都用整数格式 0（不带小数）
         for sheet in (first, nxt):
-            assert sheet["E11"].number_format == "0.00"
-            assert sheet["E25"].number_format == "0.00"
+            assert sheet["E11"].number_format == "0"
+            assert sheet["E25"].number_format == "0"
         book.close()
 
 
