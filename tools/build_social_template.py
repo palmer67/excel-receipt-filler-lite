@@ -138,16 +138,18 @@ def merged(ws, region, border=True):
     return ws[region.split(":")[0]]
 
 
-# 页脚页码：汉字用宋体常规、只有页码数字用 Arial 粗体（官方原版 PDF 数字是 Helvetica
-# 10pt、汉字宋体 11pt；数字为粗黑无衬线观感）——用字体切换格式码 &"字体,样式" 包住 &P/&N。
+# 页脚页码：汉字宋体 11pt 常规；页码数字按官方 YD PDF 原样用 Helvetica 10pt 常规（不是粗体！
+# 之前误按「数字要粗体」做成 Arial Bold 11pt，比官方又粗又大一圈）。WPS 无 Helvetica，
+# 用 `&"Arial,Regular"&10`（Word/Excel 页脚字体切换码；WPS 导出为 ArialMT 9.95pt 常规，
+# 与 Helvetica 度量兼容），数字后 `&"宋体,Regular"&11` 切回宋体 11pt。
 # 间距按官方 YD PDF 实测（字符墨迹间距 第→数字 16.7、数字→页 19.7、页→共 6.0、
 # 共→数字 17.2、数字→页 17.2pt；汉字 11pt 半角空格 5.5pt、thin U+2009 约 2.2pt、
-# hair U+200A 约 0.9pt）：第后 3 空格、数字后 3 空格+thin+hair、页与共之间 1 空格、
-# 共后 3 空格、末数字后 3 空格。实测导出后字符落点与官方差 ≤0.8pt（0.3mm）、
-# 整体中心 418.0 与官方一致、总宽 132.5 对官方 132.0pt。不要再在开头加空格：
-# WPS 会把前导空格计入并整体右移（加 1 个空格中心会偏到 421）。
-FOOTER_TEXT = ('第   &"Arial,Bold"&P&"宋体,Regular"   \u2009\u200a页 共   '
-               '&"Arial,Bold"&N&"宋体,Regular"   页')
+# hair U+200A 约 0.9pt）：第后 3 空格、数字后 3 空格+thin+2 hair、页与共之间 1 空格、
+# 共后 3 空格+hair、末数字后 3 空格+hair。实测导出各字符落点与官方差 ≤0.8pt（0.3mm）、
+# 整体中心 418.0 与官方一致、总宽 132.5 对官方 132.0pt。不要改大数字字号或加粗，也
+# 不要在开头加空格（WPS 会把前导空格计入，整体右移）。
+FOOTER_TEXT = ('第   &"Arial,Regular"&10&P&"宋体,Regular"&11   \u2009\u200a\u200a页 共   '
+               '\u200a&"Arial,Regular"&10&N&"宋体,Regular"&11   \u200a页')
 
 
 def setup_page(ws, params, last_row):

@@ -580,18 +580,20 @@ def test_social_workbook_pagination_tail_fields_and_signatures(tmp_path):
     assert last["J22"].value == "经办人：  合成公司"
     assert last["A23"].value == "缴费单位：合成公司"
     assert last.print_area.split("!")[-1].replace("$", "") == "A1:N23"
-    # 页脚：页码由工作表页脚自动生成；只有页码数字用 Arial 粗体、汉字常规（原始 XML 里带字体切换码）
+    # 页脚：页码由工作表页脚自动生成；页码数字用官方原样的 Arial Regular 10pt（WPS 导出 ArialMT 9.95，
+    # 对应官方 Helvetica 10pt 常规；不再是粗体大号），汉字宋体 11pt（原始 XML 里带字体切换码）
     import zipfile
     with zipfile.ZipFile(destination) as archive:
         sheet_xml = "".join(archive.read(name).decode("utf-8") for name in archive.namelist()
                             if name.startswith("xl/worksheets/sheet"))
     assert "&amp;P" in sheet_xml and "&amp;N" in sheet_xml
-    assert 'Arial,Bold"&amp;P' in sheet_xml and 'Arial,Bold"&amp;N' in sheet_xml
-    assert '宋体,Regular"' in sheet_xml
-    # 页脚间距按官方实测排布：第后 3 空格、数字后 3 空格+thin+hair、页与共之间 1 空格、
-    # 共后 3 空格、末数字后 3 空格（第后到数字、数字到页等间距对齐官方 YD PDF）
-    assert '第   &amp;"Arial,Bold"&amp;P&amp;"宋体,Regular"   \u2009\u200a页 共   ' in sheet_xml
-    assert '&amp;"Arial,Bold"&amp;N&amp;"宋体,Regular"   页' in sheet_xml
+    assert 'Arial,Regular"&amp;10&amp;P' in sheet_xml and 'Arial,Regular"&amp;10&amp;N' in sheet_xml
+    assert 'Arial,Bold' not in sheet_xml.split("<oddFooter>")[-1]
+    assert '宋体,Regular"&amp;11' in sheet_xml
+    # 页脚间距按官方实测排布：第后 3 空格、数字后 3 空格+thin+2 hair、页与共之间 1 空格、
+    # 共后 3 空格+hair、末数字后 3 空格+hair（字符落点对齐官方 YD PDF）
+    assert '第   &amp;"Arial,Regular"&amp;10&amp;P&amp;"宋体,Regular"&amp;11   \u2009\u200a\u200a页 共   \u200a' in sheet_xml
+    assert '&amp;"Arial,Regular"&amp;10&amp;N&amp;"宋体,Regular"&amp;11   \u200a页' in sheet_xml
     book.close()
 
 
