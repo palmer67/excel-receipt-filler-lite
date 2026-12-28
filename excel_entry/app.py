@@ -638,33 +638,53 @@ class App(tk.Tk):
         body = tk.Frame(self.stamp_tab, bg=WINDOW_BG)
         body.pack(fill="both", expand=True)
 
-        # 右侧预览卡片
-        preview_card = tk.Frame(body, bg=PANEL_BG, width=326, highlightbackground=BORDER_SOFT,
+        # 右侧预览卡片（加宽 + 占满纵向空间 + 随窗口宽度弹性伸缩，预览随卡片实际大小自适应）
+        preview_card = tk.Frame(body, bg=PANEL_BG, width=450, highlightbackground=BORDER_SOFT,
                                 highlightthickness=1)
         preview_card.pack(side="right", fill="y", padx=(12, 0))
         preview_card.pack_propagate(False)
-        tk.Label(preview_card, text="放置预览", bg=PANEL_BG, fg=TEXT_STRONG,
-                 font=(FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=14, pady=(12, 8))
+        preview_head = tk.Frame(preview_card, bg=PANEL_BG)
+        preview_head.pack(fill="x", padx=14, pady=(10, 8))
+        tk.Label(preview_head, text="放置预览", bg=PANEL_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 10, "bold")).pack(side="left")
+        Button(preview_head, text="大图预览", command=self.open_stamp_preview_window,
+               kind="secondary", bg=PANEL_BG, height=26, font_size=9, padx=8).pack(side="right")
         preview_box = tk.Frame(preview_card, bg=PANEL_RAISED, highlightbackground=BORDER_SOFT,
                                highlightthickness=1)
-        preview_box.pack(fill="x", padx=14)
+        preview_box.pack(fill="both", expand=True, padx=14)
+        self.stamp_preview_box = preview_box
         self.stamp_preview_widget = tk.Label(preview_box, bg=PANEL_RAISED, fg=MUTED,
-                                             font=BODY_FONT, justify="center", wraplength=276)
-        self.stamp_preview_widget.pack(padx=8, pady=8)
+                                             font=BODY_FONT, justify="center", wraplength=390,
+                                             cursor="hand2")
+        self.stamp_preview_widget.place(relx=0.5, rely=0.5, anchor="center")
+        self.stamp_preview_widget.bind("<Button-1>", lambda _e: self.open_stamp_preview_window())
+        self._stamp_preview_last_box = (0, 0)
+        preview_box.bind("<Configure>", self._on_stamp_preview_box_configure)
         tk.Label(preview_card, textvariable=self.stamp_preview_label, bg=PANEL_BG, fg=MUTED,
-                 font=(FONT_FAMILY, 8), justify="left", anchor="w", wraplength=294).pack(
-            anchor="w", padx=14, pady=(10, 8))
+                 font=(FONT_FAMILY, 8), justify="left", anchor="w", wraplength=420).pack(
+            anchor="w", padx=14, pady=(8, 6))
         preview_page_row = tk.Frame(preview_card, bg=PANEL_BG)
-        preview_page_row.pack(anchor="w", padx=14, pady=(0, 12))
+        preview_page_row.pack(anchor="w", padx=14, pady=(0, 10))
         tk.Label(preview_page_row, text="预览页码", bg=PANEL_BG, fg=MUTED,
                  font=(FONT_FAMILY, 9)).pack(side="left")
         Entry(preview_page_row, textvariable=self.stamp_preview_page, width=4, bg=PANEL_BG).pack(
-            side="left", padx=6)
-        tk.Label(preview_page_row, text="仅看效果", bg=PANEL_BG, fg=WEAK,
+            side="left", padx=(6, 4))
+        Button(preview_page_row, text="上一页", command=lambda: self.step_stamp_preview_page(-1),
+               kind="secondary", bg=PANEL_BG, height=26, font_size=8, padx=8).pack(side="left")
+        Button(preview_page_row, text="下一页", command=lambda: self.step_stamp_preview_page(1),
+               kind="secondary", bg=PANEL_BG, height=26, font_size=8, padx=8).pack(side="left", padx=(4, 8))
+        tk.Label(preview_page_row, text="点图放大", bg=PANEL_BG, fg=WEAK,
                  font=(FONT_FAMILY, 8)).pack(side="left")
 
         left = tk.Frame(body, bg=WINDOW_BG)
         left.pack(side="left", fill="both", expand=True)
+
+        def _fit_preview_card_width(event):
+            target = max(440, min(620, int(event.width * 0.36)))
+            if abs(int(float(preview_card.cget("width"))) - target) >= 12:
+                preview_card.configure(width=target)
+
+        body.bind("<Configure>", _fit_preview_card_width)
         label_kw = dict(bg=PANEL_BG, fg=TEXT, font=BODY_FONT)
 
         # 卡片 1：来源与输出
@@ -981,9 +1001,59 @@ class App(tk.Tk):
                 pass
         self._stamp_preview_job = self.after(300, self.refresh_stamp_preview)
 
+    def _on_stamp_preview_box_configure(self, event):
+        last_w, last_h = getattr(self, "_stamp_preview_last_box", (0, 0))
+        if event.width < 120 or event.height < 120:
+            return
+        if abs(event.width - last_w) >= 16 or abs(event.height - last_h) >= 16:
+            self.schedule_stamp_preview()
+
+    def step_stamp_preview_page(self, delta):
+        try:
+            current = int(self.stamp_preview_page.get().strip() or "1")
+        except ValueError:
+            current = 1
+        self.stamp_preview_page.set(str(max(1, current + int(delta))))
+
+    def _stamp_preview_source(self):
+        """返回 (pdf_path 或 None, 来源说明文字)，供右侧小图与大图预览共用。"""
+        from .pdf_stamp import list_pdfs
+
+        pdf_path = None
+        label = "A4 空白页预览（选择 PDF 文件或文件夹后显示实际页面）"
+        source_text = self.stamp_pdf_dir.get().strip()
+        if source_text:
+            source_path = Path(source_text)
+            pdfs = list_pdfs(source_path) if source_path.exists() else []
+            if pdfs:
+                pdf_path = pdfs[0]
+                label = f"{pdfs[0].name}"
+            elif source_path.is_file():
+                label = "所选文件不是 PDF，按 A4 空白页预览"
+            elif source_path.is_dir():
+                label = "文件夹里没有 PDF，按 A4 空白页预览"
+            else:
+                label = "路径不存在，按 A4 空白页预览"
+        return pdf_path, label
+
+    @staticmethod
+    def _stamp_pdf_page_count(pdf_path):
+        if not pdf_path:
+            return None
+        document = None
+        try:
+            import pymupdf
+            document = pymupdf.open(pdf_path)
+            return document.page_count
+        except Exception:
+            return None
+        finally:
+            if document is not None:
+                document.close()
+
     def refresh_stamp_preview(self):
         from PIL import ImageTk
-        from .pdf_stamp import list_pdfs, render_preview
+        from .pdf_stamp import render_preview
 
         self._stamp_preview_job = None
         try:
@@ -995,21 +1065,10 @@ class App(tk.Tk):
             self.stamp_preview_widget.configure(image="", text="预览页码需填写从 1 开始的整数")
             self.stamp_preview_label.set("")
             return
-        pdf_path = None
-        label = "A4 空白页预览（选择 PDF 文件或文件夹后显示实际页面）"
-        source_text = self.stamp_pdf_dir.get().strip()
-        if source_text:
-            source_path = Path(source_text)
-            pdfs = list_pdfs(source_path) if source_path.exists() else []
-            if pdfs:
-                pdf_path = pdfs[0]
-                label = f"预览：{pdfs[0].name} · 第 {page_number} 页"
-            elif source_path.is_file():
-                label = "所选文件不是 PDF，按 A4 空白页预览"
-            elif source_path.is_dir():
-                label = "文件夹里没有 PDF，按 A4 空白页预览"
-            else:
-                label = "路径不存在，按 A4 空白页预览"
+        pdf_path, source_label = self._stamp_preview_source()
+        page_count = self._stamp_pdf_page_count(pdf_path)
+        label = (f"预览：{source_label} · 第 {page_number}" + (f"/{page_count} 页" if page_count else " 页")) \
+            if pdf_path else source_label
         overlays = self.stamp_config()["overlays"]
         has_overlay = False
         for item in overlays:
@@ -1023,8 +1082,16 @@ class App(tk.Tk):
         if not has_overlay:
             label += " · 填好图片与宽/高后显示叠图效果"
         try:
-            image = render_preview(pdf_path, overlays, max_width=286,
-                                   max_height=410, page_number=page_number)
+            box = getattr(self, "stamp_preview_box", None)
+            box_w = box.winfo_width() if box is not None else 0
+            box_h = box.winfo_height() if box is not None else 0
+            self._stamp_preview_last_box = (box_w, box_h)
+            max_width = int(box_w - 20) if box_w > 150 else 424
+            max_height = int(box_h - 20) if box_h > 150 else 580
+            image = render_preview(pdf_path, overlays,
+                                   max_width=max(240, min(max_width, 1400)),
+                                   max_height=max(240, min(max_height, 1600)),
+                                   page_number=page_number)
             self._stamp_preview_photo = ImageTk.PhotoImage(image)
             self.stamp_preview_widget.configure(image=self._stamp_preview_photo, text="")
             self.stamp_preview_label.set(label)
@@ -1032,6 +1099,189 @@ class App(tk.Tk):
             self._stamp_preview_photo = None
             self.stamp_preview_widget.configure(image="", text=f"无法预览：{exc}")
             self.stamp_preview_label.set(label)
+
+    def open_stamp_preview_window(self):
+        """打开可缩放、拖动平移、翻页的大图预览窗口（按矢量重新渲染，放大后文字不糊）。"""
+        from PIL import ImageTk  # noqa: F401 - 确保 PIL 可用
+        existing = getattr(self, "_stamp_big_state", None)
+        if existing is not None and existing.get("win") is not None:
+            try:
+                if existing["win"].winfo_exists():
+                    # 同步当前页码与最新叠图参数后聚焦已有窗口
+                    existing["page_var"].set(self.stamp_preview_page.get())
+                    existing["win"].lift()
+                    existing["win"].focus_force()
+                    self._schedule_big_stamp_preview()
+                    return
+            except tk.TclError:
+                pass
+
+        win = tk.Toplevel(self)
+        win.title("叠图放置预览（大图 · Ctrl+滚轮缩放 · 拖动平移）")
+        screen_w, screen_h = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"{min(1220, screen_w - 80)}x{min(880, screen_h - 100)}")
+        win.minsize(820, 560)
+        win.configure(bg=WINDOW_BG)
+
+        state = {"win": win, "fit": True, "zoom": 1.0, "photo": None, "job": None,
+                 "last_canvas": (0, 0), "page_var": tk.StringVar(value=self.stamp_preview_page.get())}
+        self._stamp_big_state = state
+
+        bar = tk.Frame(win, bg=PANEL_BG, highlightbackground=BORDER_SOFT, highlightthickness=1)
+        bar.pack(fill="x", padx=12, pady=(10, 8))
+        bar_inner = tk.Frame(bar, bg=PANEL_BG)
+        bar_inner.pack(fill="x", padx=10, pady=8)
+
+        def step_page(delta):
+            try:
+                cur = int(state["page_var"].get().strip() or "1")
+            except ValueError:
+                cur = 1
+            state["page_var"].set(str(max(1, cur + delta)))
+
+        Button(bar_inner, text="‹ 上一页", command=lambda: step_page(-1), kind="secondary",
+               bg=PANEL_BG, height=28, font_size=9).pack(side="left")
+        tk.Label(bar_inner, text="第", bg=PANEL_BG, fg=MUTED, font=BODY_FONT).pack(side="left", padx=(8, 2))
+        Entry(bar_inner, textvariable=state["page_var"], width=5, bg=PANEL_BG, height=28).pack(side="left")
+        state["total_var"] = tk.StringVar(value="页")
+        tk.Label(bar_inner, textvariable=state["total_var"], bg=PANEL_BG, fg=MUTED,
+                 font=BODY_FONT).pack(side="left", padx=(4, 8))
+        Button(bar_inner, text="下一页 ›", command=lambda: step_page(1), kind="secondary",
+               bg=PANEL_BG, height=28, font_size=9).pack(side="left")
+
+        tk.Frame(bar_inner, bg=CARD_DIVIDER, width=1, height=22).pack(side="left", padx=12)
+
+        def zoom_by(factor):
+            state["fit"] = False
+            state["zoom"] = max(0.25, min(5.0, state["zoom"] * factor))
+            self._schedule_big_stamp_preview()
+
+        def reset_fit():
+            state["fit"] = True
+            state["zoom"] = 1.0
+            self._schedule_big_stamp_preview()
+
+        Button(bar_inner, text="－", command=lambda: zoom_by(1 / 1.2), kind="secondary",
+               bg=PANEL_BG, height=28, font_size=10, padx=8).pack(side="left")
+        state["zoom_var"] = tk.StringVar(value="适应")
+        tk.Label(bar_inner, textvariable=state["zoom_var"], bg=PANEL_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 9), width=10, anchor="center").pack(side="left", padx=4)
+        Button(bar_inner, text="＋", command=lambda: zoom_by(1.2), kind="secondary",
+               bg=PANEL_BG, height=28, font_size=10, padx=8).pack(side="left")
+        Button(bar_inner, text="恢复适应", command=reset_fit, kind="secondary",
+               bg=PANEL_BG, height=28, font_size=9).pack(side="left", padx=(8, 0))
+
+        state["info_var"] = tk.StringVar(value="")
+        tk.Label(bar_inner, textvariable=state["info_var"], bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 8), anchor="e", justify="right").pack(side="right")
+
+        canvas_wrap = tk.Frame(win, bg="#E2E8F0", highlightbackground=BORDER_SOFT, highlightthickness=1)
+        canvas_wrap.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        canvas = tk.Canvas(canvas_wrap, bg="#E2E8F0", highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(canvas_wrap, orient="vertical", command=canvas.yview)
+        hbar = ttk.Scrollbar(canvas_wrap, orient="horizontal", command=canvas.xview)
+        canvas.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+        vbar.pack(side="right", fill="y")
+        hbar.pack(side="bottom", fill="x")
+        canvas.pack(side="left", fill="both", expand=True)
+        state["canvas"] = canvas
+
+        canvas.bind("<ButtonPress-1>", lambda e: canvas.scan_mark(e.x, e.y))
+        canvas.bind("<B1-Motion>", lambda e: canvas.scan_dragto(e.x, e.y, gain=1))
+        canvas.bind("<MouseWheel>", lambda e: (
+            zoom_by(1.2 if e.delta > 0 else 1 / 1.2) if (e.state & 0x0004) else
+            canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")))
+        canvas.bind("<Shift-MouseWheel>",
+                    lambda e: canvas.xview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units"))
+
+        def on_configure(event):
+            last_w, last_h = state["last_canvas"]
+            state["last_canvas"] = (event.width, event.height)
+            if event.width > 200 and event.height > 200 and (
+                    abs(event.width - last_w) >= 24 or abs(event.height - last_h) >= 24):
+                self._schedule_big_stamp_preview()
+
+        canvas.bind("<Configure>", on_configure)
+        state["page_var"].trace_add("write", lambda *_: self._schedule_big_stamp_preview())
+        win.protocol("WM_DELETE_WINDOW", lambda: self._close_big_stamp_preview(state))
+        win.bind("<Destroy>", lambda e: self._forget_big_stamp_preview(e, state))
+        self._schedule_big_stamp_preview()
+
+    def _close_big_stamp_preview(self, state):
+        try:
+            if state.get("job") is not None:
+                self.after_cancel(state["job"])
+                state["job"] = None
+            state["win"].destroy()
+        except tk.TclError:
+            pass
+
+    def _forget_big_stamp_preview(self, event, state):
+        if event.widget is state.get("win") and self._stamp_big_state is state:
+            state["job"] = None
+            self._stamp_big_state = None
+
+    def _schedule_big_stamp_preview(self):
+        state = getattr(self, "_stamp_big_state", None)
+        if not state:
+            return
+        try:
+            if not state["win"].winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if state.get("job") is not None:
+            try:
+                self.after_cancel(state["job"])
+            except tk.TclError:
+                pass
+        state["job"] = self.after(200, self._render_big_stamp_preview)
+
+    def _render_big_stamp_preview(self):
+        from PIL import ImageTk
+        from .pdf_stamp import render_preview
+
+        state = getattr(self, "_stamp_big_state", None)
+        if not state:
+            return
+        state["job"] = None
+        try:
+            canvas = state["canvas"]
+            page_number = int(state["page_var"].get().strip())
+        except (tk.TclError, ValueError):
+            return
+        pdf_path, source_label = self._stamp_preview_source()
+        page_count = self._stamp_pdf_page_count(pdf_path)
+        state["total_var"].set(f"/ {page_count} 页" if page_count else "页")
+        canvas_w = max(400, canvas.winfo_width() - 48)
+        canvas_h = max(300, canvas.winfo_height() - 48)
+        zoom = 1.0 if state["fit"] else state["zoom"]
+        max_w, max_h = canvas_w * zoom, canvas_h * zoom
+        # 限制单次渲染的最大像素边长，避免高倍放大占满内存
+        shrink = min(1.0, 3200 / max(max_w, max_h))
+        max_w, max_h = int(max_w * shrink), int(max_h * shrink)
+        try:
+            image = render_preview(pdf_path, self.stamp_config()["overlays"],
+                                   max_width=max(200, max_w), max_height=max(200, max_h),
+                                   page_number=page_number)
+            state["photo"] = ImageTk.PhotoImage(image)
+            canvas.delete("all")
+            pad = 16
+            iw, ih = image.size
+            canvas.create_rectangle(pad - 2, pad - 2, pad + iw + 6, pad + ih + 6,
+                                    fill="#CBD5E1", outline="", tags="page")
+            canvas.create_rectangle(pad, pad, pad + iw + 4, pad + ih + 4,
+                                    fill="white", outline="#94A3B8", width=1, tags="page")
+            canvas.create_image(pad + 2, pad + 2, image=state["photo"], anchor="nw")
+            canvas.configure(scrollregion=(0, 0, iw + 2 * pad + 8, ih + 2 * pad + 8))
+            state["zoom_var"].set("适应" if state["fit"] else f"{int(round(zoom * 100))}%")
+            state["info_var"].set(f"{source_label} · 点击拖动可平移")
+        except Exception as exc:
+            state["photo"] = None
+            canvas.delete("all")
+            canvas.create_text(30, 30, anchor="nw", fill=DANGER_TEXT,
+                               font=BODY_FONT, text=f"无法预览：{exc}")
+            state["info_var"].set(source_label)
 
     def run_stamp(self):
         if not self.editable():
