@@ -39,7 +39,7 @@ class BITMAPINFOHEADER(ctypes.Structure):
     ]
 
 
-NEEDLE = os.environ.get("SHOT_TITLE", "离线工作台")
+NEEDLE = os.environ.get("SHOT_TITLE", "票单助手")
 OUT = sys.argv[1] if len(sys.argv) > 1 else "shot.png"
 
 

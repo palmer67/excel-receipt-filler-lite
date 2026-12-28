@@ -27,7 +27,7 @@ py -3.12 -m venv .venv
 cd <项目目录>
 .\.venv\Scripts\python.exe -m pytest -q      # 先跑测试
 
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Lite -DistributionRoot 'dist\资料转Excel精简版X.Y'
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Lite -DistributionRoot 'dist\票单助手X.Y'
 ```
 
 `-Lite` 出精简版（本仓库默认用法）；去掉该开关即完整版，会额外打包 PaddleOCR 运行时与模型，且要求 `models\manifest.json` 已准备好。
@@ -49,8 +49,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Lite -DistributionRoo
 ## 产物结构
 
 ```
-dist\资料转Excel精简版X.Y\资料转Excel离线版\
-├─ 资料转Excel离线版.exe      约 9.2 MB，启动器
+dist\票单助手X.Y\票单助手\
+├─ 票单助手.exe               约 9.2 MB，启动器
 ├─ _internal\                 运行库、Python、build-info.json
 │  ├─ templates\              内置汇入/汇出模板
 │  └─ assets\fonts\           内置官方原版字体 AdobeSongStd-Light.otf
@@ -63,7 +63,7 @@ dist\资料转Excel精简版X.Y\资料转Excel离线版\
 
 | 部分 | 体积 | 说明 |
 | --- | --- | --- |
-| `资料转Excel离线版.exe` | 9.2 MB | 启动器 |
+| `票单助手.exe` | 9.2 MB | 启动器 |
 | `pymupdf` | 37.3 MB | PDF 线宽归一、裁纸、叠图预览与 PDF 页数校验 |
 | `numpy` + `numpy.libs` | 26 MB | 数值计算，识别入口仍在用 |
 | `assets` | 14.9 MB | 内置官方原版字体（AdobeSongStd-Light.otf） |
@@ -81,7 +81,7 @@ dist\资料转Excel精简版X.Y\资料转Excel离线版\
 2. EXE 的字节数与修改时间
 3. `templates\` 下模板数量对不对，每套 `xlsx + json` 成对
 4. `_internal\build-info.json` 的时间戳是本次构建
-5. 双击 EXE，窗口标题应为 `资料转 Excel · 离线工作台 X.Y 正式版`
+5. 双击 EXE，窗口标题应为 `票单助手 X.Y 正式版`
 6. 随便导出一条，按 Ctrl+P 确认 1/1 页
 
 第 5 步能同时验证版本号和 `build-info.json`——标题显示「开发版」说明元数据没打进去。

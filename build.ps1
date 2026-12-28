@@ -20,13 +20,13 @@ Set-Content -LiteralPath $buildInfo -Value $buildMetadata -Encoding utf8
 $DistributionRoot = if ($DistributionRoot) {
     [System.IO.Path]::GetFullPath($DistributionRoot, $project)
 } else {
-    Join-Path (Join-Path $project 'dist') '资料转Excel正式版1.0'
+    Join-Path (Join-Path $project 'dist') '票单助手'
 }
-$out = Join-Path $DistributionRoot '资料转Excel离线版'
+$out = Join-Path $DistributionRoot '票单助手'
 if (Test-Path -LiteralPath $out) { throw "Output directory already exists; choose a new DistributionRoot: $out" }
 $pyInstallerArgs = @(
     '-m','PyInstaller','--noconfirm','--clean','--windowed','--onedir',
-    '--name','资料转Excel离线版','--distpath',$DistributionRoot,
+    '--name','票单助手','--distpath',$DistributionRoot,
     '--workpath',(Join-Path $project 'build')
 )
 if ($Lite) {

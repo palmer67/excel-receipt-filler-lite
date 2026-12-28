@@ -407,7 +407,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         apply_dark_titlebar(self)
-        self.title(f"资料转 Excel · 离线工作台 {app_version()} {build_label()}")
+        self.title(f"票单助手 {app_version()} {build_label()}")
         screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
         window_width = min(1280, max(600, screen_width - 32))
         window_height = min(860, max(500, screen_height - 64))
@@ -474,11 +474,8 @@ class App(tk.Tk):
         brand.create_line(9, 13, 9, 19, fill=ACCENT_TEXT, width=3, capstyle="round")
         brand.create_line(13, 7, 13, 19, fill=ACCENT_TEXT, width=3, capstyle="round")
         brand.create_line(17, 11, 17, 19, fill=ACCENT_TEXT, width=3, capstyle="round")
-        tk.Label(header_inner, text="资料转 Excel", bg=HEADER_BG, fg=TEXT_STRONG,
-                 font=(FONT_FAMILY, 12, "bold")).pack(side="left")
-        lite_tag = tk.Label(header_inner, text="精简版", bg=ACCENT_SOFT_BG, fg=ACCENT,
-                            font=(FONT_FAMILY, 8), padx=6, pady=1)
-        lite_tag.pack(side="left", padx=(8, 18))
+        tk.Label(header_inner, text="票单助手", bg=HEADER_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 12, "bold")).pack(side="left", padx=(0, 18))
         tk.Frame(header_inner, bg=BORDER_SOFT, width=1, height=18).pack(side="left", padx=(0, 14))
         self.current_page = "batch"
         self.page_labels: dict[str, tk.Label] = {}

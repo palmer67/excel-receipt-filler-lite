@@ -141,7 +141,7 @@ cd <项目目录>
 # build.ps1 是无 BOM 的 UTF-8，Windows PowerShell 5.1 会按 GBK 解析中文而报语法错误
 # 必须用 PowerShell 7（pwsh）执行，并绕过执行策略
 # -Lite 出精简版；不加该开关即完整版（需要先准备 OCR 模型）
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Lite -DistributionRoot 'dist\资料转Excel精简版X.Y'
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Lite -DistributionRoot 'dist\票单助手X.Y'
 ```
 
 精简版构建约 1–2 分钟（完整版 5–6 分钟）。**构建期间不要改源码**——PyInstaller 在分析阶段读文件，中途改动会打出新旧混杂的包。

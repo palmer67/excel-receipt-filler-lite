@@ -14,7 +14,7 @@ user32.SetProcessDPIAware()
 
 TARGET_PID = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() and int(sys.argv[1]) > 1 else None
 OUT = sys.argv[2] if len(sys.argv) > 2 else "shot.png"
-NEEDLE = os.environ.get("SHOT_TITLE", "资料转 Excel")
+NEEDLE = os.environ.get("SHOT_TITLE", "票单助手")
 
 found = []
 
