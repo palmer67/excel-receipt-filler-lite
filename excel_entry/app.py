@@ -26,10 +26,10 @@ from .excel_input import inspect_excel, read_excel
 from .recognition import Page, Recognizer, page_record
 from .runtime import (enforce_offline, load_settings, ocr_available, portable_templates_root,
                       save_settings, user_root)
-from .theme import (ACCENT, ACCENT_TEXT, BODY_FONT, BORDER, DANGER_TEXT, FONT_FAMILY,
-                    FOOTER_BG, HEADER_BG, MUTED, PANEL_BG, SELECT_BG, SUCCESS_TEXT, TEXT, TEXT_STRONG,
-                    WARNING_TEXT, WEAK, WINDOW_BG, apply_dark_titlebar, apply_theme,
-                    apply_window_theme)
+from .theme import (ACCENT, ACCENT_DIM, ACCENT_SOFT_BG, ACCENT_TEXT, BODY_FONT, BORDER, BORDER_SOFT,
+                    DANGER_BG, DANGER_TEXT, DIVIDER, FONT_FAMILY, FOOTER_BG, HEADER_BG, HOVER_BG, MUTED,
+                    PANEL_BG, PANEL_RAISED, SELECT_BG, SUCCESS_TEXT, TEXT, TEXT_STRONG, WARNING_TEXT,
+                    WEAK, WINDOW_BG, apply_dark_titlebar, apply_theme, apply_window_theme)
 from .ui_kit import (CARD_DIVIDER, Button, Combobox, Entry, MenuPopup, menu_group, menu_item,
                      menu_sep, rounded_photo)
 
@@ -370,6 +370,39 @@ def related_receipt_template_indices(templates, selected_index):
     return (selected_index, matches[0]) if len(matches) == 1 else (selected_index,)
 
 
+_NUMERIC_TRANSLATE = str.maketrans("０１２３４５６７８９。．−－", "0123456789..--")
+
+
+def normalize_numeric_text(raw: str, decimal: bool = True) -> str:
+    """把中文输入法常见的全角数字、中文句号转成半角小数格式，输入中间态（如 '30.'、'-'）原样保留。"""
+    text = str(raw or "").translate(_NUMERIC_TRANSLATE).replace(" ", "")
+    if not decimal:
+        return text.split(".")[0]
+    if text.count(".") > 1:
+        head, *rest = text.split(".")
+        text = head + "." + "".join(rest)
+    return text
+
+
+def bind_numeric_sanitizer(var: tk.StringVar, decimal: bool = True):
+    """trace 净化输入：全角转半角且不吞掉正在输入的小数点（'30.' 保持 '30.'）。"""
+    state = {"busy": False}
+
+    def _fix(*_args):
+        if state["busy"]:
+            return
+        raw = var.get()
+        fixed = normalize_numeric_text(raw, decimal=decimal)
+        if fixed != raw:
+            state["busy"] = True
+            try:
+                var.set(fixed)
+            finally:
+                state["busy"] = False
+
+    return var.trace_add("write", _fix)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -429,73 +462,72 @@ class App(tk.Tk):
 
     def _build(self):
         apply_theme(self)
+        # 顶部白色导航栏 + 底部 1px 分隔线
         header = tk.Frame(self, bg=HEADER_BG)
         header.pack(fill="x")
         header_inner = tk.Frame(header, bg=HEADER_BG)
-        header_inner.pack(fill="x", padx=16, pady=(12, 11))
-        brand = tk.Canvas(header_inner, width=24, height=24, bg=HEADER_BG, highlightthickness=0)
+        header_inner.pack(fill="x", padx=18, pady=(11, 10))
+        brand = tk.Canvas(header_inner, width=26, height=26, bg=HEADER_BG, highlightthickness=0)
         brand.pack(side="left", padx=(0, 9))
-        self._brand_photo = rounded_photo(24, 24, 7, ACCENT, None, HEADER_BG)
+        self._brand_photo = rounded_photo(26, 26, 7, ACCENT, None, HEADER_BG)
         brand.create_image(0, 0, image=self._brand_photo, anchor="nw")
-        # 三根圆头条，中间最高：和设计稿的品牌标记一致
-        brand.create_line(8, 11, 8, 17, fill=ACCENT_TEXT, width=3, capstyle="round")
-        brand.create_line(12, 7, 12, 19, fill=ACCENT_TEXT, width=3, capstyle="round")
-        brand.create_line(16, 12, 16, 17, fill=ACCENT_TEXT, width=3, capstyle="round")
-        tk.Label(header_inner, text="回单工作台", bg=HEADER_BG, fg=TEXT_STRONG,
-                 font=(FONT_FAMILY, 11, "bold")).pack(side="left")
-        tk.Frame(header_inner, bg=BORDER, width=1, height=16).pack(side="left", padx=14)
-        self.current_page = "fill"
+        brand.create_line(9, 13, 9, 19, fill=ACCENT_TEXT, width=3, capstyle="round")
+        brand.create_line(13, 7, 13, 19, fill=ACCENT_TEXT, width=3, capstyle="round")
+        brand.create_line(17, 11, 17, 19, fill=ACCENT_TEXT, width=3, capstyle="round")
+        tk.Label(header_inner, text="资料转 Excel", bg=HEADER_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 12, "bold")).pack(side="left")
+        lite_tag = tk.Label(header_inner, text="精简版", bg=ACCENT_SOFT_BG, fg=ACCENT,
+                            font=(FONT_FAMILY, 8), padx=6, pady=1)
+        lite_tag.pack(side="left", padx=(8, 18))
+        tk.Frame(header_inner, bg=BORDER_SOFT, width=1, height=18).pack(side="left", padx=(0, 14))
+        self.current_page = "batch"
         self.page_labels: dict[str, tk.Label] = {}
         self.page_underlines: dict[str, tk.Frame] = {}
-        for key, text in (("fill", "填写回单模板"), ("convert", "图片 / PDF 提取"), ("stamp", "PDF 叠图"),
-                          ("batch", "缴费明细批量")):
+        # 精简版不提供「图片 / PDF 提取」；页签顺序：缴费明细批量、PDF 叠图、回单模板填写
+        for key, text in (("batch", "缴费明细批量"), ("stamp", "PDF 叠图"), ("fill", "回单模板填写")):
             holder = tk.Frame(header_inner, bg=HEADER_BG)
-            holder.pack(side="left", padx=(0, 18))
+            holder.pack(side="left", padx=(0, 24))
             label = tk.Label(holder, text=text, bg=HEADER_BG, fg=MUTED,
                              font=(FONT_FAMILY, 10), cursor="hand2")
             label.pack()
-            # 选中态靠 2px 下划线区分，两个页签不再是「看起来一样」
-            underline = tk.Frame(holder, bg=HEADER_BG, height=2)
-            underline.pack(fill="x", pady=(3, 0))
+            underline = tk.Frame(holder, bg=HEADER_BG, height=3)
+            underline.pack(fill="x", pady=(5, 0))
             label.bind("<Button-1>", lambda _event, target=key: self.switch_page(target))
+            holder.bind("<Button-1>", lambda _event, target=key: self.switch_page(target))
             label.bind("<Enter>", lambda _event, target=key: self.hover_page(target, True))
             label.bind("<Leave>", lambda _event, target=key: self.hover_page(target, False))
             self.page_labels[key] = label
             self.page_underlines[key] = underline
-        # 固定叫「工作进度」：里面是打开 / 保存，不该随批次名改文字
-        self.progress_button = Button(header_inner, text="工作进度 ▼", command=self.progress_menu,
-                                      kind="secondary", bg=HEADER_BG, height=28)
+        self.progress_button = Button(header_inner, text="存档 / 进度 ▼", command=self.progress_menu,
+                                      kind="secondary", bg=HEADER_BG, height=28, font_size=9)
         self.progress_button.pack(side="right")
+        tk.Frame(self, bg=BORDER_SOFT, height=1).pack(fill="x")
+
         self.page_host = tk.Frame(self, bg=WINDOW_BG)
         self.page_host.pack(fill="both", expand=True)
         self.convert_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
         self.stamp_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
         self.batch_detail_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
         self.fill_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
-        self.fill_tab.pack(fill="both", expand=True)
-        self.switch_page("fill")
+        # 「图片 / PDF 提取」底层控件保留（不显示、不可切换），保证旧工作进度的保存/恢复字段不丢。
+        import_label = "导入 PDF（本版无图片识别）" if self.ocr else "导入图片 / PDF"
         bar = tk.Frame(self.convert_tab, bg=WINDOW_BG)
-        bar.pack(fill="x", pady=(14, 0))
-        import_label = "导入 PDF（本版无图片识别）" if not self.ocr else "导入图片 / PDF"
+        bar.pack(fill="x")
         for label, command in ((import_label, self.import_documents), ("文字与原图校正", self.edit_page),
-                               ("拆分选中页面", self.split_page),
-                               ("导出提取结果", self.export_direct)):
+                               ("拆分选中页面", self.split_page), ("导出提取结果", self.export_direct)):
             Button(bar, text=label, command=command, kind="secondary", bg=WINDOW_BG).pack(side="left", padx=(0, 6))
-        tk.Label(self.convert_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9), justify="left", anchor="w",
-                 wraplength=1000,
-                 text=("图片和 PDF 仅提取文字/数据与来源位置，核对后导出可编辑 Excel；不重建原单据版式。双击文字修改，必要时按 y 坐标拆分页内单据。重复导入会跳过已成功来源。"
-                       if self.ocr else
-                       "本版为精简版：只提取带文字层的 PDF，图片与扫描件请改用完整版。提取的文字可核对后导出可编辑 Excel，不重建原单据版式。")).pack(fill="x", pady=(8, 10))
         pages_card = tk.Frame(self.convert_tab, bg=PANEL_BG)
-        pages_card.pack(fill="both", expand=True, pady=(0, 8))
-        self.page_tree = ttk.Treeview(pages_card, columns=("file", "page", "texts", "issues"), show="headings", selectmode="extended")
-        for key, label, width in (("file", "原始资料", 430), ("page", "页", 65), ("texts", "提取文字", 95), ("issues", "核对提示", 400)):
+        pages_card.pack(fill="both", expand=True)
+        self.page_tree = ttk.Treeview(pages_card, columns=("file", "page", "texts", "issues"),
+                                      show="headings", selectmode="extended")
+        for key, label, width in (("file", "原始资料", 430), ("page", "页", 65),
+                                  ("texts", "提取文字", 95), ("issues", "核对提示", 400)):
             self.page_tree.heading(key, text=label)
             self.page_tree.column(key, width=width)
-        self.page_tree.pack(fill="both", expand=True, padx=1, pady=1)
+        self.page_tree.pack(fill="both", expand=True)
         self.page_tree.bind("<Double-1>", lambda event: self.edit_page())
         Button(self.convert_tab, text="将选中页加入导出记录", command=self.pages_to_records,
-               kind="secondary", bg=WINDOW_BG).pack(anchor="w", pady=8)
+               kind="secondary", bg=WINDOW_BG).pack(anchor="w")
         self._build_stamp_tab()
         self._build_batch_detail_tab()
         # 批次标题：只在有记录时出现，空表交给中间的空状态引导
@@ -558,7 +590,7 @@ class App(tk.Tk):
         tk.Frame(footer, bg=CARD_DIVIDER, height=1).pack(fill="x")
         footer_inner = tk.Frame(footer, bg=FOOTER_BG)
         footer_inner.pack(fill="x", padx=16, pady=(7, 8))
-        self.status = tk.StringVar(value="就绪 · 导入客户 Excel 或打开已有进度即可开始")
+        self.status = tk.StringVar(value="就绪")
         self.status_dot = tk.Canvas(footer_inner, width=8, height=8, bg=FOOTER_BG, highlightthickness=0)
         self._status_dot_id = self.status_dot.create_oval(1, 1, 7, 7, fill=WEAK, outline=WEAK)
         self.status_dot.pack(side="left", padx=(0, 8))
@@ -571,9 +603,21 @@ class App(tk.Tk):
         self.template_hint = tk.StringVar(value="")
         tk.Label(footer_inner, textvariable=self.template_hint, bg=FOOTER_BG, fg=WEAK,
                  font=(FONT_FAMILY, 9)).pack(side="right")
+        self.switch_page("batch")
+
+    # 叠图行各列 (列号, minsize, weight)，表头与每一行共用同一套列宽约束保证上下对齐
+    _STAMP_GRID_SPECS = (
+        (0, 44, 0), (1, 110, 1), (2, 60, 0), (3, 66, 0), (4, 66, 0),
+        (5, 66, 0), (6, 66, 0), (7, 52, 0), (8, 64, 0), (9, 44, 0),
+    )
+
+    @classmethod
+    def _configure_stamp_grid(cls, frame):
+        for col, minsize, weight in cls._STAMP_GRID_SPECS:
+            frame.columnconfigure(col, minsize=minsize, weight=weight)
 
     def _build_stamp_tab(self):
-        """「PDF 叠图」页签：批量给每份 PDF（或单个 PDF）叠加固定透明图片，另存到新目录。"""
+        """「PDF 叠图」页签：卡片分区、坐标表格对齐、右侧实时预览卡片。"""
         self.stamp_pdf_dir = tk.StringVar(value="")
         self.stamp_output_dir = tk.StringVar(value="")
         self.stamp_preview_page = tk.StringVar(value="1")
@@ -583,93 +627,110 @@ class App(tk.Tk):
         self._stamp_preview_job = None
         self.stamp_preview_page.trace_add("write", lambda *_: self.schedule_stamp_preview())
 
-        tk.Label(self.stamp_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9),
-                 justify="left", anchor="w", wraplength=1000,
-                 text="把统一的透明图片批量叠加到所选文件夹内每份 PDF（也可只选一个 PDF 文件测试），输出到新目录"
-                      "（不修改原 PDF）。坐标与尺寸单位为毫米，原点在页面左上角；每张图可单独设置放置页"
-                      "（「仅第」留空 = 每页都放，填页码 = 只放该页）；勾选「文字下」= 图片放在文字下层"
-                      "（章不遮字），取消勾选 = 图片盖在文字上。").pack(fill="x", pady=(0, 10))
+        self._page_header(
+            self.stamp_tab,
+            "PDF 叠图",
+            "给 PDF 批量叠上公章和二维码；套用险种预设一键定位，换公司只需换图片。",
+            "坐标与尺寸单位均为毫米，原点位于页面左上角。页码留空 = 每页都放，填数字 = 只放该页（例如二维码只在第 1 页）；"
+            "勾选「文字下」= 图片放在文字下层不遮字，取消勾选 = 图片盖在文字/表格线上方。预设可叠加后按「开始叠图」输出到新目录，"
+            "不会修改源 PDF。")
+
         body = tk.Frame(self.stamp_tab, bg=WINDOW_BG)
         body.pack(fill="both", expand=True)
-        # 先固定右侧预览宽度，保证窗口较窄时预览也不会被挤出可视区域
-        preview_card = tk.Frame(body, bg=PANEL_BG, width=318, highlightbackground=BORDER, highlightthickness=1)
-        preview_card.pack(side="right", fill="y", padx=(14, 0))
+
+        # 右侧预览卡片
+        preview_card = tk.Frame(body, bg=PANEL_BG, width=326, highlightbackground=BORDER_SOFT,
+                                highlightthickness=1)
+        preview_card.pack(side="right", fill="y", padx=(12, 0))
         preview_card.pack_propagate(False)
         tk.Label(preview_card, text="放置预览", bg=PANEL_BG, fg=TEXT_STRONG,
-                 font=(FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=12, pady=(10, 6))
-        self.stamp_preview_widget = tk.Label(preview_card, bg=PANEL_BG, fg=MUTED, font=BODY_FONT,
-                                             justify="center", wraplength=286)
-        self.stamp_preview_widget.pack(padx=12, pady=(0, 6))
+                 font=(FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=14, pady=(12, 8))
+        preview_box = tk.Frame(preview_card, bg=PANEL_RAISED, highlightbackground=BORDER_SOFT,
+                               highlightthickness=1)
+        preview_box.pack(fill="x", padx=14)
+        self.stamp_preview_widget = tk.Label(preview_box, bg=PANEL_RAISED, fg=MUTED,
+                                             font=BODY_FONT, justify="center", wraplength=276)
+        self.stamp_preview_widget.pack(padx=8, pady=8)
         tk.Label(preview_card, textvariable=self.stamp_preview_label, bg=PANEL_BG, fg=MUTED,
-                 font=(FONT_FAMILY, 8), justify="left", anchor="w", wraplength=290).pack(
-            anchor="w", padx=12, pady=(0, 6))
+                 font=(FONT_FAMILY, 8), justify="left", anchor="w", wraplength=294).pack(
+            anchor="w", padx=14, pady=(10, 8))
         preview_page_row = tk.Frame(preview_card, bg=PANEL_BG)
-        preview_page_row.pack(anchor="w", padx=12, pady=(0, 10))
-        tk.Label(preview_page_row, text="预览第", bg=PANEL_BG, fg=MUTED,
-                 font=(FONT_FAMILY, 8)).pack(side="left")
+        preview_page_row.pack(anchor="w", padx=14, pady=(0, 12))
+        tk.Label(preview_page_row, text="预览页码", bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).pack(side="left")
         Entry(preview_page_row, textvariable=self.stamp_preview_page, width=4, bg=PANEL_BG).pack(
-            side="left", padx=4)
-        tk.Label(preview_page_row, text="页（只影响预览，不改导出）", bg=PANEL_BG, fg=MUTED,
+            side="left", padx=6)
+        tk.Label(preview_page_row, text="仅看效果", bg=PANEL_BG, fg=WEAK,
                  font=(FONT_FAMILY, 8)).pack(side="left")
 
         left = tk.Frame(body, bg=WINDOW_BG)
         left.pack(side="left", fill="both", expand=True)
-        dirs = tk.Frame(left, bg=WINDOW_BG)
-        dirs.pack(fill="x", pady=(0, 8))
-        dirs.columnconfigure(1, weight=1)
-        tk.Label(dirs, text="PDF 来源", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(
-            row=0, column=0, sticky="w", pady=4)
-        Entry(dirs, textvariable=self.stamp_pdf_dir, width=30, bg=WINDOW_BG).grid(
-            row=0, column=1, sticky="ew", padx=(10, 8), pady=4)
-        source_buttons = tk.Frame(dirs, bg=WINDOW_BG)
-        source_buttons.grid(row=0, column=2, pady=4)
-        Button(source_buttons, text="选文件夹…", command=self.choose_stamp_pdf_dir, kind="secondary",
-               bg=WINDOW_BG, height=28).pack(side="left")
-        Button(source_buttons, text="选单个 PDF…", command=self.choose_stamp_pdf_file, kind="secondary",
-               bg=WINDOW_BG, height=28).pack(side="left", padx=(6, 0))
-        tk.Label(dirs, text="输出目录", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(
-            row=1, column=0, sticky="w", pady=4)
-        Entry(dirs, textvariable=self.stamp_output_dir, width=30, bg=WINDOW_BG).grid(
-            row=1, column=1, sticky="ew", padx=(10, 8), pady=4)
-        Button(dirs, text="选目录…", command=self.choose_stamp_output_dir, kind="secondary",
-               bg=WINDOW_BG, height=28).grid(row=1, column=2, pady=4)
+        label_kw = dict(bg=PANEL_BG, fg=TEXT, font=BODY_FONT)
 
-        preset_bar = tk.Frame(left, bg=WINDOW_BG)
-        preset_bar.pack(fill="x", pady=(0, 4))
-        tk.Label(preset_bar, text="险种位置预设：", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
+        # 卡片 1：来源与输出
+        _c1, c1 = self._card(left, "来源与输出")
+        c1.columnconfigure(1, weight=1)
+        tk.Label(c1, text="PDF 来源", **label_kw).grid(row=0, column=0, sticky="w", pady=4)
+        Entry(c1, textvariable=self.stamp_pdf_dir, width=24, bg=PANEL_BG).grid(
+            row=0, column=1, sticky="ew", padx=(12, 8), pady=4)
+        src_btns = tk.Frame(c1, bg=PANEL_BG)
+        src_btns.grid(row=0, column=2, sticky="w", pady=4)
+        Button(src_btns, text="选文件夹…", command=self.choose_stamp_pdf_dir, kind="secondary",
+               bg=PANEL_BG, height=30, font_size=9).pack(side="left")
+        Button(src_btns, text="选单个 PDF…", command=self.choose_stamp_pdf_file, kind="secondary",
+               bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(6, 0))
+        tk.Label(c1, text="输出目录", **label_kw).grid(row=1, column=0, sticky="w", pady=4)
+        Entry(c1, textvariable=self.stamp_output_dir, width=24, bg=PANEL_BG).grid(
+            row=1, column=1, sticky="ew", padx=(12, 8), pady=4)
+        Button(c1, text="选目录…", command=self.choose_stamp_output_dir, kind="secondary",
+               bg=PANEL_BG, height=30, font_size=9).grid(row=1, column=2, sticky="w", pady=4)
+
+        # 卡片 2：险种预设与按角色换图
+        _c2, c2 = self._card(left, "险种位置预设")
+        c2.columnconfigure(1, weight=1)
+        preset_bar = tk.Frame(c2, bg=PANEL_BG)
+        preset_bar.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        tk.Label(preset_bar, text="险种", **label_kw).pack(side="left")
         self.stamp_preset_choice = tk.StringVar(value=stamp_presets.preset_labels()[0])
         self.stamp_preset_box = Combobox(preset_bar, textvariable=self.stamp_preset_choice,
                                          values=stamp_presets.preset_labels(), width=16,
-                                         bg=WINDOW_BG, state="readonly")
-        self.stamp_preset_box.pack(side="left", padx=(6, 6))
+                                         bg=PANEL_BG, state="readonly")
+        self.stamp_preset_box.pack(side="left", padx=(12, 8))
         Button(preset_bar, text="套用预设", command=self.apply_stamp_preset, kind="secondary",
-               bg=WINDOW_BG, height=28).pack(side="left")
+               bg=PANEL_BG, height=30, font_size=9).pack(side="left")
         self.stamp_preset_default_img = tk.BooleanVar(value=False)
-        ttk.Checkbutton(preset_bar, text="本次套用强制用内置图", variable=self.stamp_preset_default_img).pack(
-            side="left", padx=(8, 0))
-        self.stamp_preset_img_frame = tk.Frame(left, bg=WINDOW_BG)
-        self.stamp_preset_img_frame.pack(fill="x", pady=(0, 2))
-        tk.Label(left, text="上方按险种单独换图（只换图片、位置尺寸不动，自动记忆）；下方每行也可单独微调。",
-                 bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 8), anchor="w").pack(fill="x", pady=(0, 4))
+        ttk.Checkbutton(preset_bar, text="本次套用强制用内置图", variable=self.stamp_preset_default_img,
+                        style="Card.TCheckbutton").pack(side="left", padx=(12, 0))
+        self.stamp_preset_img_frame = tk.Frame(c2, bg=PANEL_BG)
+        self.stamp_preset_img_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        tk.Label(c2, text="只换图不动位置尺寸，改过的用图自动按险种记忆；下方列表可再微调坐标。",
+                 bg=PANEL_BG, fg=MUTED, font=(FONT_FAMILY, 8), anchor="w").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self.stamp_preset_box.bind("<<ComboboxSelected>>", lambda _e: self._refresh_stamp_preset_role_pickers())
         self._refresh_stamp_preset_role_pickers()
 
-        images_head = tk.Frame(left, bg=WINDOW_BG)
-        images_head.pack(fill="x", pady=(2, 4))
-        tk.Label(images_head, text="叠加图片（每张图可单独设置放置页：留空 = 每页都放，填数字 = 只放该页；"
-                                   "「文字下」= 放在文字下层，章不遮字）",
-                 bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
-        Button(images_head, text="添加图片", command=self.add_stamp_row, kind="secondary",
-               bg=WINDOW_BG, height=28).pack(side="right")
-        self.stamp_rows_frame = tk.Frame(left, bg=WINDOW_BG)
-        self.stamp_rows_frame.pack(fill="x")
+        # 卡片 3：叠加图片列表（坐标表格对齐）
+        _c3, c3 = self._card(left, "叠加图片（坐标单位 mm）", expand=True)
+        actions_row = tk.Frame(c3, bg=PANEL_BG)
+        actions_row.pack(fill="x", pady=(0, 8))
+        Button(actions_row, text="开始叠图", command=self.run_stamp, kind="primary",
+               bg=PANEL_BG, height=32, padx=20).pack(side="left")
+        Button(actions_row, text="添加图片", command=self.add_stamp_row, kind="secondary",
+               bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(8, 0))
+        tk.Label(actions_row, text="页码留空 = 每页都放", bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(12, 0))
 
-        actions = tk.Frame(left, bg=WINDOW_BG)
-        actions.pack(fill="x", pady=(12, 0))
-        Button(actions, text="开始叠图", command=self.run_stamp, kind="primary",
-               bg=WINDOW_BG, height=32).pack(side="left")
-        tk.Label(actions, text="输出到新目录，源 PDF 保持不变", bg=WINDOW_BG, fg=MUTED,
-                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 0))
+        head = tk.Frame(c3, bg=PANEL_RAISED)
+        head.pack(fill="x")
+        self._configure_stamp_grid(head)
+        for col, text in ((0, "图号"), (1, "图片路径"), (2, ""), (3, "X"), (4, "Y"),
+                          (5, "宽"), (6, "高"), (7, "仅第几页"), (8, "文字下"), (9, "")):
+            tk.Label(head, text=text, bg=PANEL_RAISED, fg=MUTED, font=(FONT_FAMILY, 8),
+                     anchor="w" if col in (1, 3, 4, 5, 6) else "center").grid(
+                         row=0, column=col, sticky="w" if col in (1, 3, 4, 5, 6) else "ew",
+                         padx=(6 if col == 1 else 3, 3), pady=5)
+        self.stamp_rows_frame = tk.Frame(c3, bg=PANEL_BG)
+        self.stamp_rows_frame.pack(fill="x", pady=(4, 0))
 
     def add_stamp_row(self, data=None):
         data = data if isinstance(data, dict) else {}
@@ -681,40 +742,32 @@ class App(tk.Tk):
         raw_page = data.get("page")
         page_var = tk.StringVar(value="" if raw_page is None else str(raw_page).strip())
         below_var = tk.BooleanVar(value=str(data.get("layer") or "below").strip().lower() != "above")
-        frame = tk.Frame(self.stamp_rows_frame, bg=WINDOW_BG)
+        frame = tk.Frame(self.stamp_rows_frame, bg=PANEL_BG)
         frame.pack(fill="x", pady=2)
-        frame.columnconfigure(1, weight=1)
-        label_var = tk.StringVar()
-        tk.Label(frame, textvariable=label_var, bg=WINDOW_BG, fg=MUTED, width=5, anchor="w",
-                 font=(FONT_FAMILY, 9)).grid(row=0, column=0, sticky="w")
-        Entry(frame, textvariable=image_var, width=13, bg=WINDOW_BG).grid(
+        self._configure_stamp_grid(frame)
+        label_var = tk.StringVar(value="")
+        tk.Label(frame, textvariable=label_var, bg=PANEL_BG, fg=MUTED, anchor="w",
+                 font=(FONT_FAMILY, 9)).grid(row=0, column=0, sticky="w", padx=(0, 2))
+        Entry(frame, textvariable=image_var, width=10, bg=PANEL_BG, height=30).grid(
             row=0, column=1, sticky="ew", padx=(2, 4))
         row = {"frame": frame, "label_var": label_var, "image": image_var, "x": x_var,
                "y": y_var, "width": width_var, "height": height_var, "page": page_var,
                "below": below_var, "preset_key": data.get("preset_key"),
                "preset_role": data.get("preset_role")}
-        Button(frame, text="选择…", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
-               bg=WINDOW_BG, height=28).grid(row=0, column=2, padx=(0, 6))
-        for offset, (key, text, width) in enumerate((("x", "X", 5), ("y", "Y", 5),
-                                                      ("width", "宽", 5), ("height", "高", 5))):
-            column = 3 + offset * 2
-            tk.Label(frame, text=text, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).grid(
-                row=0, column=column, padx=(2, 2))
-            Entry(frame, textvariable=row[key], width=width, bg=WINDOW_BG).grid(
-                row=0, column=column + 1)
-        # 单图放置页：留空=每页都放，填页码=只放该页（多张图可各自不同）
-        tk.Label(frame, text="仅第", bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).grid(
-            row=0, column=11, padx=(6, 2))
-        Entry(frame, textvariable=page_var, width=3, bg=WINDOW_BG).grid(row=0, column=12)
-        tk.Label(frame, text="页", bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).grid(
-            row=0, column=13, padx=(2, 4))
-        Button(frame, text="删除", command=lambda r=row: self.remove_stamp_row(r), kind="quiet",
-               bg=WINDOW_BG, height=28).grid(row=0, column=14, padx=(6, 0))
-        # 层级：默认在文字下层（章不遮字），取消勾选则盖在文字/表格线上
-        ttk.Checkbutton(frame, text="文字下", variable=below_var,
-                        command=self.schedule_stamp_preview).grid(row=0, column=15, padx=(6, 0))
+        Button(frame, text="选择", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
+               bg=PANEL_BG, height=28, font_size=9, padx=8).grid(row=0, column=2, padx=(0, 4), sticky="w")
+        for col, key in ((3, "x"), (4, "y"), (5, "width"), (6, "height"), (7, "page")):
+            Entry(frame, textvariable=row[key], width=6, bg=PANEL_BG, height=30).grid(
+                row=0, column=col, sticky="ew", padx=(0, 4))
+        ttk.Checkbutton(frame, variable=below_var, style="Card.TCheckbutton",
+                        command=self.schedule_stamp_preview).grid(row=0, column=8, padx=(0, 4))
+        Button(frame, text="删", command=lambda r=row: self.remove_stamp_row(r), kind="quiet",
+               bg=PANEL_BG, height=28, font_size=9, padx=6).grid(row=0, column=9, sticky="w")
         self.stamp_overlays.append(row)
         self.renumber_stamp_rows()
+        for variable in (x_var, y_var, width_var, height_var):
+            bind_numeric_sanitizer(variable, decimal=True)
+        bind_numeric_sanitizer(page_var, decimal=False)
         for variable in (image_var, x_var, y_var, width_var, height_var, page_var, below_var):
             variable.trace_add("write", lambda *_: self.schedule_stamp_preview())
         self.schedule_stamp_preview()
@@ -786,6 +839,7 @@ class App(tk.Tk):
             return
         for child in list(frame.winfo_children()):
             child.destroy()
+        frame.columnconfigure(1, weight=1)
         key = stamp_presets.preset_key_for_label(self.stamp_preset_choice.get())
         settings = load_settings()
         saved = stamp_presets.saved_images_for(settings, key)
@@ -796,17 +850,17 @@ class App(tk.Tk):
             current_img = default_img if (use_builtin or not saved.get(spec["role"])) else saved[spec["role"]]
             var = tk.StringVar(value=current_img)
             scope_text = "仅第1页" if spec["page"] else "每页"
-            tk.Label(frame, text=f"{spec['role_label']}（{scope_text}）：", bg=WINDOW_BG, fg=TEXT,
-                     font=(FONT_FAMILY, 9)).grid(row=index, column=0, sticky="w", pady=1)
-            Entry(frame, textvariable=var, width=34, bg=WINDOW_BG).grid(
-                row=index, column=1, sticky="ew", padx=(4, 4), pady=1)
-            frame.columnconfigure(1, weight=1)
-            Button(frame, text="选图…", kind="secondary", bg=WINDOW_BG, height=26,
+            tk.Label(frame, text=f"{spec['role_label']}（{scope_text}）", bg=PANEL_BG, fg=TEXT,
+                     font=(FONT_FAMILY, 9), anchor="w").grid(row=index, column=0, sticky="w", pady=3)
+            frame.columnconfigure(0, minsize=168)
+            Entry(frame, textvariable=var, width=28, bg=PANEL_BG, height=30).grid(
+                row=index, column=1, sticky="ew", padx=(10, 6), pady=3)
+            Button(frame, text="选图…", kind="secondary", bg=PANEL_BG, height=28, font_size=9,
                    command=lambda k=key, s=spec, v=var: self.choose_stamp_preset_role_image(k, s, v)
-                   ).grid(row=index, column=2, padx=(0, 4), pady=1)
-            Button(frame, text="恢复内置图", kind="quiet", bg=WINDOW_BG, height=26,
+                   ).grid(row=index, column=2, padx=(0, 4), pady=3)
+            Button(frame, text="恢复内置图", kind="quiet", bg=PANEL_BG, height=28, font_size=9,
                    command=lambda k=key, s=spec, d=default_img: self.reset_stamp_preset_role_image(k, s, d)
-                   ).grid(row=index, column=3, pady=1)
+                   ).grid(row=index, column=3, pady=3)
 
     def choose_stamp_preset_role_image(self, key, spec, var):
         path = filedialog.askopenfilename(
@@ -1039,7 +1093,7 @@ class App(tk.Tk):
         self.run_job(work, complete)
 
     def _build_batch_detail_tab(self):
-        """「缴费明细批量」页签：一个源 Excel 填成一份明细表（xlsx + PDF），先校验再导出。"""
+        """「缴费明细批量」页签：卡片式分区、默认首页，先校验再导出。"""
         self.batch_input_dir = tk.StringVar(value="")
         self.batch_output_dir = tk.StringVar(value="")
         self.batch_recursive = tk.BooleanVar(value=True)
@@ -1049,80 +1103,101 @@ class App(tk.Tk):
         self.batch_items: list = []
         self._batch_output_auto = True
 
-        tk.Label(self.batch_detail_tab, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9),
-                 justify="left", anchor="w", wraplength=1040,
-                 text="把每个客户 Excel 各填成一份缴费明细表（xlsx + PDF）：按文件名 / 文件夹名自动识别养老、工伤、医保、生育模板，"
-                      "自动从源表表头提取单位名称、社保编码/单位编号、经办/打印日期、险种类型、缴费期间等。双击任意行可查看提取值并手工修改"
-                      "（空字段标红），也可一键把单位信息同步到同单位全部文件；导出前统一汇总提醒缺信息的文件。").pack(fill="x", pady=(0, 10))
-        dirs = tk.Frame(self.batch_detail_tab, bg=WINDOW_BG)
-        dirs.pack(fill="x", pady=(0, 6))
-        dirs.columnconfigure(1, weight=1)
-        tk.Label(dirs, text="源文件夹", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(row=0, column=0, sticky="w", pady=4)
-        Entry(dirs, textvariable=self.batch_input_dir, width=30, bg=WINDOW_BG).grid(
-            row=0, column=1, sticky="ew", padx=(10, 8), pady=4)
-        input_side = tk.Frame(dirs, bg=WINDOW_BG)
-        input_side.grid(row=0, column=2, sticky="w", pady=4)
-        Button(input_side, text="选文件夹…", command=self.choose_batch_input_dir, kind="secondary",
-               bg=WINDOW_BG, height=28).pack(side="left")
-        ttk.Checkbutton(input_side, text="包含子文件夹", variable=self.batch_recursive,
-                        command=self.on_batch_scan_option_change).pack(side="left", padx=(8, 0))
-        tk.Label(dirs, text="输出目录", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).grid(row=1, column=0, sticky="w", pady=4)
-        Entry(dirs, textvariable=self.batch_output_dir, width=30, bg=WINDOW_BG).grid(
-            row=1, column=1, sticky="ew", padx=(10, 8), pady=4)
-        Button(dirs, text="选目录…", command=self.choose_batch_output_dir, kind="secondary",
-               bg=WINDOW_BG, height=28).grid(row=1, column=2, sticky="w", pady=4)
+        self._page_header(
+            self.batch_detail_tab,
+            "缴费明细批量",
+            "一个源 Excel 生成一份标准缴费明细表；自动识别险种与单位信息，双击行可核对修改。",
+            "功能说明：按文件名 / 文件夹名自动识别养老、工伤、医保、生育模板，自动从源表表头提取单位名称、社保编码/单位编号、"
+            "经办/打印日期、险种类型、缴费期间等。双击任意行（或选中后点右侧「查看 / 编辑单位信息」）可查看提取值并修改，"
+            "空字段标红；支持「应用到全部文件（同单位）」一键同步。医保文件若混入生育/大额行，默认只保留职工基本医疗行。"
+            "全部文件通过校验后才会导出；若有缺信息会在导出前汇总提醒并拦截。")
 
-        options = tk.Frame(self.batch_detail_tab, bg=WINDOW_BG)
-        options.pack(fill="x", pady=(4, 6))
-        tk.Label(options, text="匹配模板", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
-        self.batch_template_box = Combobox(options, textvariable=self.batch_template_choice, values=(),
-                                           width=20, bg=WINDOW_BG, state="readonly")
-        self.batch_template_box.pack(side="left", padx=(8, 8))
+        _card1, dirs = self._card(self.batch_detail_tab, "来源与输出")
+        dirs.columnconfigure(1, weight=1)
+        label_kw = dict(bg=PANEL_BG, fg=TEXT, font=BODY_FONT)
+        tk.Label(dirs, text="源文件夹", **label_kw).grid(row=0, column=0, sticky="w", pady=5)
+        Entry(dirs, textvariable=self.batch_input_dir, width=30, bg=PANEL_BG).grid(
+            row=0, column=1, sticky="ew", padx=(12, 8), pady=5)
+        input_side = tk.Frame(dirs, bg=PANEL_BG)
+        input_side.grid(row=0, column=2, sticky="w", pady=5)
+        Button(input_side, text="选文件夹…", command=self.choose_batch_input_dir, kind="secondary",
+               bg=PANEL_BG, height=30, font_size=9).pack(side="left")
+        ttk.Checkbutton(input_side, text="包含子文件夹", variable=self.batch_recursive,
+                        style="Card.TCheckbutton",
+                        command=self.on_batch_scan_option_change).pack(side="left", padx=(10, 0))
+
+        tk.Label(dirs, text="输出目录", **label_kw).grid(row=1, column=0, sticky="w", pady=5)
+        Entry(dirs, textvariable=self.batch_output_dir, width=30, bg=PANEL_BG).grid(
+            row=1, column=1, sticky="ew", padx=(12, 8), pady=5)
+        Button(dirs, text="选目录…", command=self.choose_batch_output_dir, kind="secondary",
+               bg=PANEL_BG, height=30, font_size=9).grid(row=1, column=2, sticky="w", pady=5)
+
+        tk.Label(dirs, text="匹配模板", **label_kw).grid(row=2, column=0, sticky="w", pady=5)
+        tpl_row = tk.Frame(dirs, bg=PANEL_BG)
+        tpl_row.grid(row=2, column=1, columnspan=2, sticky="w", pady=5)
+        self.batch_template_box = Combobox(tpl_row, textvariable=self.batch_template_choice, values=(),
+                                           width=22, bg=PANEL_BG, state="readonly")
+        self.batch_template_box.pack(side="left")
         self.batch_template_box.bind("<<ComboboxSelected>>", lambda _event: self.on_batch_scan_option_change())
-        Button(options, text="重新扫描校验", command=self.scan_batch_detail, kind="secondary",
-               bg=WINDOW_BG, height=28).pack(side="left")
-        tk.Label(options, textvariable=self.batch_detail_summary, bg=WINDOW_BG, fg=MUTED,
-                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(12, 0))
+        Button(tpl_row, text="重新扫描校验", command=self.scan_batch_detail, kind="secondary",
+               bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(8, 8))
+        tk.Label(tpl_row, text="一般保持「按文件名自动识别」即可", bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).pack(side="left")
         self.refresh_batch_template_choices()
 
-        card = tk.Frame(self.batch_detail_tab, bg=PANEL_BG)
-        card.pack(fill="both", expand=True, pady=(0, 8))
-        card.rowconfigure(0, weight=1)
-        card.columnconfigure(0, weight=1)
+        # 文件列表卡片：占满剩余高度，底部固定操作栏
+        list_card, body = self._card(self.batch_detail_tab, None, expand=True)
+
+        bottom_bar = tk.Frame(body, bg=PANEL_BG)
+        bottom_bar.pack(side="bottom", fill="x", pady=(10, 0))
+        tk.Frame(bottom_bar, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 10))
+        bottom_row = tk.Frame(bottom_bar, bg=PANEL_BG)
+        bottom_row.pack(fill="x")
+        Button(bottom_row, text="开始批量导出", command=self.run_batch_export, kind="primary",
+               bg=PANEL_BG, height=34, padx=20).pack(side="left")
+        tk.Label(bottom_row, text="导出格式", bg=PANEL_BG, fg=TEXT,
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(16, 6))
+        for value, label in (("pdf", "仅 PDF"), ("xlsx", "仅 xlsx"), ("both", "全部导出（xlsx + PDF）")):
+            ttk.Radiobutton(bottom_row, text=label, value=value,
+                            variable=self.batch_export_format,
+                            style="Card.TRadiobutton").pack(side="left", padx=(0, 4))
+        Button(bottom_row, text="查看 / 编辑单位信息", command=self.open_batch_item_editor,
+               kind="secondary", bg=PANEL_BG, height=32, font_size=9).pack(side="right")
+
+        toolbar = tk.Frame(body, bg=PANEL_BG)
+        toolbar.pack(side="top", fill="x", pady=(0, 8))
+        tk.Label(toolbar, textvariable=self.batch_detail_summary, bg=PANEL_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9), anchor="w").pack(side="left", fill="x", expand=True)
+        tk.Label(toolbar, text="双击行可修改单位信息", bg=PANEL_BG, fg=WEAK,
+                 font=(FONT_FAMILY, 9)).pack(side="right", padx=(10, 0))
+
+        tree_wrap = tk.Frame(body, bg=PANEL_BG, highlightbackground=BORDER_SOFT, highlightthickness=1)
+        tree_wrap.pack(side="top", fill="both", expand=True)
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
         columns = ("file", "template", "unit", "code", "period", "rows", "amount", "pages", "status")
-        self.batch_tree = ttk.Treeview(card, columns=columns, show="headings", selectmode="browse")
+        self.batch_tree = ttk.Treeview(tree_wrap, columns=columns, show="headings", selectmode="browse")
         for key, label, width, stretch in (
-                ("file", "源文件", 210, True), ("template", "模板", 88, False),
-                ("unit", "单位名称", 190, False), ("code", "社保编码/单位编号", 185, False),
-                ("period", "费款所属期", 155, False), ("rows", "人数", 48, False),
-                ("amount", "合计金额", 88, False), ("pages", "页数", 44, False),
-                ("status", "校验结果", 260, True)):
+                ("file", "源文件", 230, True), ("template", "模板", 96, False),
+                ("unit", "单位名称", 190, True), ("code", "社保编码/单位编号", 175, False),
+                ("period", "费款所属期", 150, False), ("rows", "人数", 52, False),
+                ("amount", "合计金额", 96, False), ("pages", "页数", 50, False),
+                ("status", "校验结果", 250, True)):
             self.batch_tree.heading(key, text=label)
             self.batch_tree.column(key, width=width, minwidth=40, stretch=stretch,
                                    anchor="w" if key in ("file", "unit", "status") else "center")
-        scroll_y = ttk.Scrollbar(card, orient="vertical", command=self.batch_tree.yview)
-        scroll_x = ttk.Scrollbar(card, orient="horizontal", command=self.batch_tree.xview)
+        scroll_y = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.batch_tree.yview)
+        scroll_x = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.batch_tree.xview)
         self.batch_tree.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
-        self.batch_tree.grid(row=0, column=0, sticky="nsew", padx=(1, 0), pady=(1, 0))
+        self.batch_tree.grid(row=0, column=0, sticky="nsew")
         scroll_y.grid(row=0, column=1, sticky="ns")
         scroll_x.grid(row=1, column=0, sticky="ew")
+        self.batch_tree.tag_configure("odd", background=PANEL_RAISED)
+        self.batch_tree.tag_configure("even", background=PANEL_BG)
         self.batch_tree.tag_configure("bad", foreground=DANGER_TEXT)
-        self.batch_tree.tag_configure("ok", foreground=TEXT)
+        self.batch_tree.tag_configure("ok", foreground=SUCCESS_TEXT)
         self.batch_tree.tag_configure("muted", foreground=WARNING_TEXT)
         self.batch_tree.bind("<Double-1>", self._on_batch_tree_double)
-
-        actions = tk.Frame(self.batch_detail_tab, bg=WINDOW_BG)
-        actions.pack(fill="x")
-        Button(actions, text="开始批量导出", command=self.run_batch_export, kind="primary",
-               bg=WINDOW_BG, height=32).pack(side="left")
-        tk.Label(actions, text="导出格式：", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left", padx=(12, 2))
-        for value, label in (("pdf", "仅 PDF"), ("xlsx", "仅 xlsx"), ("both", "全部导出（xlsx + PDF）")):
-            ttk.Radiobutton(actions, text=label, value=value,
-                            variable=self.batch_export_format).pack(side="left", padx=(2, 2))
-        Button(actions, text="查看 / 编辑单位信息", command=self.open_batch_item_editor,
-               kind="secondary", bg=WINDOW_BG, height=32).pack(side="left", padx=(8, 0))
-        tk.Label(actions, text="双击任意行查看/修改提取的单位信息；输出目录不能与源文件夹相同，源文件不会被修改",
-                 bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 0))
 
     def detail_batch_templates(self):
         return [(config, path) for config, path in self.templates
@@ -1231,7 +1306,8 @@ class App(tk.Tk):
         tree.delete(*tree.get_children())
         for index, item in enumerate(self.batch_items):
             tag = "ok" if item.ok else ("bad" if (item.missing_fields or item.errors) else "muted")
-            tree.insert("", "end", iid=str(index), values=self._batch_row_values(item), tags=(tag,))
+            parity = "odd" if index % 2 else "even"
+            tree.insert("", "end", iid=str(index), values=self._batch_row_values(item), tags=(tag, parity))
         if selected_index is not None and selected_index < len(self.batch_items):
             tree.selection_set(str(selected_index))
             tree.focus(str(selected_index))
@@ -1243,7 +1319,8 @@ class App(tk.Tk):
             iid = str(index)
             tag = "ok" if item.ok else ("bad" if (item.missing_fields or item.errors) else "muted")
             if iid in existing:
-                tree.item(iid, values=self._batch_row_values(item), tags=(tag,))
+                parity = "odd" if index % 2 else "even"
+                tree.item(iid, values=self._batch_row_values(item), tags=(tag, parity))
         self.batch_detail_summary.set(self._batch_summary_text())
 
     def _on_batch_tree_double(self, event):
@@ -1353,7 +1430,7 @@ class App(tk.Tk):
                     type("RawView", (), {"meta": item.extracted_meta, "records": item.records,
                                          "config": item.config, "row_overrides": {}})(), k, m)
                 if not value:
-                    e.configure(bg="#FDECEA", highlightbackground=DANGER_TEXT)
+                    e.configure(bg=DANGER_BG, highlightbackground=DANGER_TEXT)
                     lw.configure(fg=DANGER_TEXT, font=(FONT_FAMILY, 10, "bold"))
                     ol.configure(text="为空！导出前必须填写", fg=DANGER_TEXT)
                 else:
@@ -1512,7 +1589,7 @@ class App(tk.Tk):
                 else:
                     label, tag = f"{entry['status']}：{entry['reason']}", "bad"
                 tree.set(row_id, "status", label)
-                tree.item(row_id, tags=(tag,))
+                tree.item(row_id, tags=(tag, "odd" if int(row_id) % 2 else "even"))
             self.batch_detail_summary.set(f"导出完成：成功 {result['success']}，失败 {result['failed']}，"
                                    f"已取消 {result['cancelled']}（共 {result['total']} 份）")
             self.status.set(f"批量明细导出：成功 {result['success']}；失败 {result['failed']}；"
@@ -1534,28 +1611,77 @@ class App(tk.Tk):
         self.run_job(work, complete)
 
     def hover_page(self, key, entering):
-        """页签悬停：非当前页从弱化转为正文色。"""
+        """页签悬停：非当前页悬停变主色蓝。"""
         if key == self.current_page:
             return
-        self.page_labels[key].configure(fg=TEXT_STRONG if entering else MUTED)
+        self.page_labels[key].configure(fg=ACCENT if entering else MUTED)
 
     def switch_page(self, key):
-        """切换「填写回单模板」「图片 / PDF 提取」与「PDF 叠图」。"""
+        """切换可见页签：缴费明细批量 / PDF 叠图 / 回单模板填写（精简版不再提供图片/PDF提取页）。"""
+        if key == "convert" or key not in ("batch", "stamp", "fill"):
+            key = "batch"
         self.current_page = key
         for name, label in self.page_labels.items():
             active = name == key
-            label.configure(fg=TEXT_STRONG if active else MUTED,
+            label.configure(fg=ACCENT if active else MUTED,
                             font=(FONT_FAMILY, 10, "bold" if active else "normal"))
             self.page_underlines[name].configure(bg=ACCENT if active else HEADER_BG)
-        for name, frame in (("fill", self.fill_tab), ("convert", self.convert_tab),
-                            ("stamp", self.stamp_tab), ("batch", self.batch_detail_tab)):
+        self.convert_tab.pack_forget()
+        for name, frame in (("fill", self.fill_tab), ("stamp", self.stamp_tab),
+                            ("batch", self.batch_detail_tab)):
             if name == key:
-                if name in ("convert", "stamp", "batch"):
-                    frame.pack(fill="both", expand=True, padx=16, pady=(14, 10))
-                else:
-                    frame.pack(fill="both", expand=True)
+                frame.pack(fill="both", expand=True, padx=16, pady=(12, 10))
             else:
                 frame.pack_forget()
+
+    @staticmethod
+    def _page_header(parent, title, subtitle, help_text):
+        """页面标题 + 一句话副标题 + 可展开「使用说明」，不再把大段说明堆在顶部。"""
+        top = tk.Frame(parent, bg=WINDOW_BG)
+        top.pack(fill="x", pady=(0, 8))
+        titles = tk.Frame(top, bg=WINDOW_BG)
+        titles.pack(side="left", fill="x", expand=True)
+        tk.Label(titles, text=title, bg=WINDOW_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 13, "bold"), anchor="w").pack(anchor="w")
+        tk.Label(titles, text=subtitle, bg=WINDOW_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9), anchor="w").pack(anchor="w", pady=(2, 0))
+        slot = tk.Frame(parent, bg=WINDOW_BG)
+        slot.pack(fill="x")
+        banner = tk.Frame(slot, bg=ACCENT_SOFT_BG, highlightbackground=ACCENT_DIM,
+                          highlightthickness=1)
+        state = {"open": False}
+
+        def toggle():
+            state["open"] = not state["open"]
+            if state["open"]:
+                banner.pack(fill="x", pady=(0, 10))
+                btn.configure(text="收起说明 ▴")
+            else:
+                banner.pack_forget()
+                btn.configure(text="使用说明 ▾")
+
+        btn = Button(top, text="使用说明 ▾", kind="quiet", command=toggle, height=26, font_size=9)
+        btn.pack(side="right", anchor="n")
+        tk.Label(banner, text=help_text, bg=ACCENT_SOFT_BG, fg=TEXT,
+                 font=(FONT_FAMILY, 9), justify="left", anchor="w", wraplength=1060,
+                 padx=12, pady=9).pack(fill="x")
+
+    @staticmethod
+    def _card(parent, title=None, expand=False):
+        """纯白卡片：1px 浅灰边框，可选卡片标题；expand=True 时纵向吃满剩余空间。"""
+        card = tk.Frame(parent, bg=PANEL_BG, highlightbackground=BORDER_SOFT, highlightthickness=1)
+        card.pack(fill="both", expand=expand, pady=(0, 10))
+        if title:
+            tk.Label(card, text=title, bg=PANEL_BG, fg=TEXT_STRONG,
+                     font=(FONT_FAMILY, 10, "bold"), anchor="w").pack(
+                         fill="x", padx=14, pady=(10, 6))
+        body = tk.Frame(card, bg=PANEL_BG)
+        body.pack(fill="both", expand=expand,
+                  padx=14, pady=(0, 12) if title else 12)
+        if expand:
+            card.rowconfigure(len(card.winfo_children()) - 1, weight=1)
+            card.columnconfigure(0, weight=1)
+        return card, body
 
     def progress_menu(self):
         """工作进度的打开 / 保存入口，挂在按钮下方，不再跟着鼠标跑。"""

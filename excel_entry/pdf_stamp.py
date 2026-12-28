@@ -300,7 +300,7 @@ def render_preview(pdf_path, overlays, max_width=300, max_height=430, page_numbe
     canvas = Image.new("RGBA", size, "white")
     if page_layer is None:
         draw = ImageDraw.Draw(canvas)
-        draw.rectangle((0, 0, size[0] - 1, size[1] - 1), outline="#DCDED5")
+        draw.rectangle((0, 0, size[0] - 1, size[1] - 1), outline="#CBD5E1")
     scale = canvas.width / page_width_pt
     below, above = [], []
     for overlay in overlays or []:

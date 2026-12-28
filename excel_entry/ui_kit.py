@@ -21,8 +21,8 @@ from .theme import (ACCENT, ACCENT_PRESSED, ACCENT_TEXT, BORDER, DANGER_BG, DANG
                     RADIUS_CHIP, RADIUS_CONTROL, SELECT_BG, SHADOW_BOTTOM, TEXT, TEXT_STRONG,
                     WARNING_BG, WARNING_TEXT, WEAK, WINDOW_BG)
 
-BORDER_SOFT = "#E7E8DF"
-CARD_DIVIDER = "#E5E7DC"
+BORDER_SOFT = "#E2E8F0"
+CARD_DIVIDER = "#E2E8F0"
 
 SAMPLE = 4
 CACHE_LIMIT = 160
@@ -106,8 +106,13 @@ class _Rounded(tk.Canvas):
 class Entry(_Rounded):
     """Rounded text field; hosts a flat native Entry so IME and selection keep working."""
 
-    def __init__(self, parent, textvariable=None, width=20, bg=WINDOW_BG, height=32,
+    def __init__(self, parent, textvariable=None, width=20, bg=None, height=32,
                  radius=RADIUS_CONTROL, readonly=False, font_size=10, justify="left"):
+        if bg is None:
+            try:
+                bg = parent.cget("bg")
+            except Exception:
+                bg = WINDOW_BG
         self._font = tkfont.Font(family=FONT_FAMILY, size=font_size)
         pixel_width = width * self._font.measure("0") + 24
         super().__init__(parent, pixel_width, height, bg)
@@ -122,15 +127,29 @@ class Entry(_Rounded):
         self._window = self.create_window(12, height / 2, window=self._field, anchor="w",
                                           width=max(1, pixel_width - 24), height=height - 12)
         self.bind("<Configure>", self._on_configure)
+        self.bind("<Button-1>", self._focus_field)
         self._field.bind("<FocusIn>", lambda _event: self._draw(ACCENT))
-        self._field.bind("<FocusOut>", lambda _event: self._draw(BORDER_SOFT))
+        self._field.bind("<FocusOut>", lambda _event: self._draw(BORDER))
+        self._draw(BORDER)
+
+    def _focus_field(self, _event=None):
+        try:
+            self._field.focus_set()
+        except Exception:
+            pass
 
     def _draw(self, border):
         self._place_plate(INPUT_BG, border, self._radius, height=self._height)
 
     def _on_configure(self, _event):
-        self._draw(BORDER_SOFT)
+        self._draw(ACCENT if self.focus_get_field() else BORDER)
         self.itemconfigure(self._window, width=max(1, self.winfo_width() - 24), height=self._height - 12)
+
+    def focus_get_field(self):
+        try:
+            return self.winfo_toplevel().focus_get() is self._field
+        except Exception:
+            return False
 
     def focus_set(self):
         self._field.focus_set()
@@ -156,7 +175,7 @@ class Entry(_Rounded):
 class Combobox(Entry):
     """Rounded readonly/editable combo box with a native listbox popup."""
 
-    def __init__(self, parent, textvariable=None, values=(), width=20, bg=WINDOW_BG,
+    def __init__(self, parent, textvariable=None, values=(), width=20, bg=None,
                  height=32, radius=RADIUS_CONTROL, state="readonly", font_size=10):
         super().__init__(parent, textvariable=textvariable, width=width, bg=bg, height=height,
                          radius=radius, readonly=state == "readonly", font_size=font_size)
@@ -165,10 +184,33 @@ class Combobox(Entry):
         self._variable = textvariable
         self._readonly = state == "readonly"
         self._popup = None
+        self._syncing = False
         self._arrow = self.create_polygon(0, 0, 0, 0, 0, 0, fill=MUTED, tags="arrow")
         self._layout_arrow()
         self.bind("<Button-1>", self._on_click)
         self._field.bind("<Button-1>", self._on_click)
+        # 原生 readonly Entry 在尚未映射的容器里只通过 textvariable 赋值时可能不重绘文字，
+        # 这里在每次变量变化与控件首次映射显示时强制把文字写进内部 Entry。
+        self.bind("<Map>", lambda _e: self._sync_display(), add="+")
+        if self._variable is not None:
+            self._variable.trace_add("write", lambda *_: self._sync_display())
+        self._sync_display()
+
+    def _sync_display(self):
+        if self._syncing or not self._field.winfo_exists():
+            return
+        target = self._variable.get() if self._variable is not None else self._field.get()
+        if self._field.get() == target:
+            return
+        self._syncing = True
+        try:
+            state = self._field.cget("state")
+            self._field.configure(state="normal")
+            self._field.delete(0, "end")
+            self._field.insert(0, target)
+            self._field.configure(state=state)
+        finally:
+            self._syncing = False
 
     def _layout_arrow(self):
         width, height = self.winfo_width() or int(self["width"]), self._height
@@ -290,19 +332,24 @@ class Panel(_Rounded):
 
 
 BUTTON_STYLES = {
-    "primary": (ACCENT, ACCENT_TEXT, ACCENT_PRESSED, "#1B3A2D", None, ACCENT_TEXT, "bold"),
-    "secondary": (None, "#3C423A", HOVER_BG, "#E7E8DE", BORDER, TEXT_STRONG, "normal"),
-    "quiet": (None, MUTED, HOVER_BG, "#E7E8DE", None, TEXT_STRONG, "normal"),
-    "danger": (DANGER_BG, DANGER_TEXT, "#F6DAD3", "#F0CCC4", None, DANGER_TEXT, "bold"),
-    "warning": (WARNING_BG, WARNING_TEXT, "#F4E6C4", "#EEDAC0", None, WARNING_TEXT, "bold"),
+    "primary": (ACCENT, ACCENT_TEXT, ACCENT_PRESSED, "#1E40AF", None, ACCENT_TEXT, "bold"),
+    "secondary": (PANEL_BG, TEXT_STRONG, HOVER_BG, "#E2E8F0", BORDER, ACCENT, "normal"),
+    "quiet": (None, MUTED, HOVER_BG, "#E2E8F0", None, ACCENT, "normal"),
+    "danger": (DANGER_BG, DANGER_TEXT, "#FEE2E2", "#FECACA", None, DANGER_TEXT, "bold"),
+    "warning": (WARNING_BG, WARNING_TEXT, "#FEF08A", "#FDE68A", None, WARNING_TEXT, "bold"),
 }
 
 
 class Button(_Rounded):
     """Flat rounded button; keeps ttk.Button's pack/grid usage."""
 
-    def __init__(self, parent, text="", command=None, kind="secondary", bg=WINDOW_BG,
+    def __init__(self, parent, text="", command=None, kind="secondary", bg=None,
                  radius=RADIUS_CONTROL, height=32, padx=14, font_size=10):
+        if bg is None:
+            try:
+                bg = parent.cget("bg")
+            except Exception:
+                bg = WINDOW_BG
         fill, fg, hover_fill, press_fill, border, hover_fg, weight = BUTTON_STYLES[kind]
         self._font = tkfont.Font(family=FONT_FAMILY, size=font_size, weight=weight)
         width = self._font.measure(text) + padx * 2
@@ -399,7 +446,7 @@ class Button(_Rounded):
 class Chip(tk.Canvas):
     """Small rounded counter badge bound to a StringVar."""
 
-    def __init__(self, parent, variable, bg=PANEL_BG, fg=MUTED, fill="#F0F0E7", radius=RADIUS_CHIP,
+    def __init__(self, parent, variable, bg=PANEL_BG, fg=MUTED, fill=PANEL_RAISED, radius=RADIUS_CHIP,
                  font_size=9):
         self._font = tkfont.Font(family=FONT_FAMILY, size=font_size)
         self._var, self._fg, self._fill, self._radius, self._bg = variable, fg, fill, radius, bg

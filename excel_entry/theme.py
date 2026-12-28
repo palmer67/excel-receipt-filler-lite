@@ -5,45 +5,46 @@ import tkinter as tk
 from tkinter import ttk
 
 
-# 浅色体系：米白纸感。正文深墨绿灰，主色为深绿，选中用极淡的绿。
-WINDOW_BG = "#FDFCF8"
-FOOTER_BG = "#F5F4EE"
+# 现代蓝白商务风：冷调浅灰底 + 纯白卡片细边框 + 商务蓝主色，文字对比清晰。
+WINDOW_BG = "#F3F5F9"
+FOOTER_BG = "#FFFFFF"
 PANEL_BG = "#FFFFFF"
-PANEL_RAISED = "#F6F6EE"
-HEADER_BG = "#F0F0E9"
-HOVER_BG = "#EAEBE0"
-SELECT_BG = "#E4EEE4"
+PANEL_RAISED = "#F8FAFC"
+HEADER_BG = "#FFFFFF"
+HOVER_BG = "#F1F5F9"
+SELECT_BG = "#E8F0FE"
 INPUT_BG = "#FFFFFF"
-BORDER = "#DCDED5"
-BORDER_SOFT = "#E7E8DF"
-DIVIDER = "#E8E9E0"
-TEXT = "#252925"
-TEXT_STRONG = "#14180F"
-MUTED = "#6A7067"
-WEAK = "#8B9187"
-ACCENT = "#2F5B49"
-ACCENT_PRESSED = "#24483A"
+BORDER = "#CBD5E1"
+BORDER_SOFT = "#E2E8F0"
+DIVIDER = "#E2E8F0"
+TEXT = "#1E293B"
+TEXT_STRONG = "#0F172A"
+MUTED = "#475569"
+WEAK = "#94A3B8"
+ACCENT = "#2563EB"
+ACCENT_PRESSED = "#1D4ED8"
 ACCENT_TEXT = "#FFFFFF"
-ACCENT_DIM = "#C6D9CC"
-SUCCESS_TEXT = "#2E6B47"
-SUCCESS_BG = "#E6F1E7"
-WARNING_TEXT = "#80530E"
-WARNING_BG = "#FAF0D8"
-DANGER_TEXT = "#A13A2C"
-DANGER_BG = "#FBEAE5"
-SCROLLBAR_TRACK = "#F4F3EC"
-SCROLLBAR_THUMB = "#D3D6CB"
-PROGRESS_TROUGH = "#E4E6DC"
+ACCENT_DIM = "#BFDBFE"
+ACCENT_SOFT_BG = "#EFF6FF"
+SUCCESS_TEXT = "#15803D"
+SUCCESS_BG = "#DCFCE7"
+WARNING_TEXT = "#B45309"
+WARNING_BG = "#FEF3C7"
+DANGER_TEXT = "#DC2626"
+DANGER_BG = "#FEE2E2"
+SCROLLBAR_TRACK = "#F8FAFC"
+SCROLLBAR_THUMB = "#CBD5E1"
+PROGRESS_TROUGH = "#E2E8F0"
 
 # 浅色下顶部高光取纯白（白卡片上不可见），底部暗边用极淡的灰模拟一层薄投影。
 HIGHLIGHT_TOP = "#FFFFFF"
-SHADOW_BOTTOM = "#ECEDE4"
+SHADOW_BOTTOM = "#F1F5F9"
 
-RADIUS_CARD = 12
-RADIUS_CONTROL = 8
+RADIUS_CARD = 10
+RADIUS_CONTROL = 6
 RADIUS_CHIP = 6
 HEIGHT_CONTROL = 32
-ROW_HEIGHT = 38
+ROW_HEIGHT = 34
 GAP = 8
 
 FONT_FAMILY = "Microsoft YaHei UI"
@@ -68,7 +69,7 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
     style.configure(".", background=WINDOW_BG, foreground=TEXT, font=BODY_FONT)
     style.configure("TFrame", background=WINDOW_BG)
     style.configure("TLabel", background=WINDOW_BG, foreground=TEXT, font=BODY_FONT)
-    style.configure("TButton", background=PANEL_RAISED, foreground=TEXT, bordercolor=BORDER,
+    style.configure("TButton", background=PANEL_BG, foreground=TEXT_STRONG, bordercolor=BORDER,
                     lightcolor=BORDER, darkcolor=BORDER, relief="flat",
                     padding=(10, 6), font=BODY_FONT)
     style.map("TButton", background=[("active", HOVER_BG), ("pressed", SELECT_BG)],
@@ -78,7 +79,7 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
                     relief="flat", font=(FONT_FAMILY, 10, "bold"), padding=(12, 8))
     style.map("Primary.TButton", background=[("active", ACCENT_PRESSED), ("pressed", ACCENT_PRESSED)],
               foreground=[("active", ACCENT_TEXT), ("pressed", ACCENT_TEXT)])
-    style.configure("Secondary.TButton", background=PANEL_RAISED, foreground=TEXT,
+    style.configure("Secondary.TButton", background=PANEL_BG, foreground=TEXT_STRONG,
                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
                     relief="flat", padding=(10, 6), font=BODY_FONT)
     style.map("Secondary.TButton", background=[("active", HOVER_BG), ("pressed", SELECT_BG)])
@@ -86,13 +87,13 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
                     bordercolor=WINDOW_BG, lightcolor=WINDOW_BG, darkcolor=WINDOW_BG,
                     relief="flat", padding=(8, 5), font=BODY_FONT)
     style.map("Quiet.TButton", background=[("active", HOVER_BG), ("pressed", SELECT_BG)],
-              foreground=[("active", TEXT), ("pressed", TEXT)])
-    style.configure("Card.TFrame", background=PANEL_BG, bordercolor=BORDER,
-                    lightcolor=BORDER, darkcolor=BORDER, borderwidth=1,
+              foreground=[("active", ACCENT), ("pressed", ACCENT)])
+    style.configure("Card.TFrame", background=PANEL_BG, bordercolor=BORDER_SOFT,
+                    lightcolor=BORDER_SOFT, darkcolor=BORDER_SOFT, borderwidth=1,
                     relief="solid")
     style.configure("CardInner.TFrame", background=PANEL_BG, borderwidth=0)
     style.configure("Card.TLabel", background=PANEL_BG, foreground=TEXT, font=BODY_FONT)
-    style.configure("CardTitle.TLabel", background=PANEL_BG, foreground=TEXT,
+    style.configure("CardTitle.TLabel", background=PANEL_BG, foreground=TEXT_STRONG,
                     font=(FONT_FAMILY, 11, "bold"))
     style.configure("AppTitle.TLabel", background=HEADER_BG, foreground=TEXT_STRONG,
                     font=(FONT_FAMILY, 13, "bold"))
@@ -106,26 +107,32 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
                     darkcolor=BORDER, arrowcolor=MUTED)
     style.map("TCombobox", fieldbackground=[("readonly", INPUT_BG)],
               foreground=[("readonly", TEXT)], background=[("readonly", INPUT_BG)])
-    style.configure("TCheckbutton", background=WINDOW_BG, foreground=TEXT)
-    style.map("TCheckbutton", background=[("active", WINDOW_BG)], foreground=[("disabled", WEAK)])
+    for name, bg in (("TCheckbutton", WINDOW_BG), ("Card.TCheckbutton", PANEL_BG),
+                     ("TRadiobutton", WINDOW_BG), ("Card.TRadiobutton", PANEL_BG)):
+        style.configure(name, background=bg, foreground=TEXT, font=(FONT_FAMILY, 9),
+                        focuscolor=bg, indicatorcolor=INPUT_BG, indicatormargin=(0, 0, 4, 0))
+        style.map(name,
+                  background=[("active", bg)],
+                  foreground=[("disabled", WEAK), ("active", TEXT_STRONG)],
+                  indicatorcolor=[("selected", ACCENT), ("!disabled", INPUT_BG)],
+                  bordercolor=[("selected", ACCENT), ("!disabled", BORDER)])
     style.configure("TNotebook", background=WINDOW_BG, borderwidth=0, bordercolor=WINDOW_BG,
                     lightcolor=WINDOW_BG, darkcolor=WINDOW_BG,
                     tabmargins=(0, 0, 0, 0), focuscolor=WINDOW_BG)
     style.configure("TNotebook.Tab", background=PANEL_RAISED, foreground=MUTED,
-                    bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
+                    bordercolor=BORDER_SOFT, lightcolor=BORDER_SOFT, darkcolor=BORDER_SOFT,
                     padding=(12, 6))
     style.map("TNotebook.Tab", background=[("selected", PANEL_BG), ("active", HOVER_BG)],
-              foreground=[("selected", TEXT), ("active", TEXT)])
+              foreground=[("selected", ACCENT), ("active", TEXT)])
     style.configure("TPanedwindow", background=WINDOW_BG)
     style.configure("Treeview", background=PANEL_BG, fieldbackground=PANEL_BG,
                     foreground=TEXT, rowheight=ROW_HEIGHT, borderwidth=0,
                     bordercolor=PANEL_BG, lightcolor=PANEL_BG, darkcolor=PANEL_BG,
-                    relief="flat", font=BODY_FONT)
-    style.configure("Treeview.Heading", background=PANEL_RAISED, foreground=MUTED,
-                    relief="flat", borderwidth=0, font=HEADING_FONT, padding=(0, 6))
-    style.map("Treeview", background=[("selected", SELECT_BG), ("active", HOVER_BG)],
-              foreground=[("selected", TEXT_STRONG)])
-    style.map("Treeview.Heading", background=[("active", PANEL_RAISED)], foreground=[("active", TEXT)])
+                    relief="flat", font=(FONT_FAMILY, 9))
+    style.configure("Treeview.Heading", background=PANEL_RAISED, foreground=TEXT_STRONG,
+                    relief="flat", borderwidth=0, font=(FONT_FAMILY, 9, "bold"), padding=(6, 8))
+    style.map("Treeview", background=[("selected", SELECT_BG)], foreground=[("selected", TEXT_STRONG)])
+    style.map("Treeview.Heading", background=[("active", HOVER_BG)], foreground=[("active", TEXT_STRONG)])
     style.layout("Treeview.Heading", [
         ("Treeheading.cell", {"sticky": "nswe"}),
         ("Treeheading.padding", {"sticky": "nswe", "children": [
@@ -136,7 +143,7 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
     style.configure("TScrollbar", background=SCROLLBAR_THUMB, troughcolor=SCROLLBAR_TRACK,
                     bordercolor=SCROLLBAR_TRACK, lightcolor=SCROLLBAR_TRACK,
                     darkcolor=SCROLLBAR_TRACK, arrowcolor=MUTED, width=10)
-    style.map("TScrollbar", background=[("active", "#C3C6BA"), ("pressed", "#B3B7AA")])
+    style.map("TScrollbar", background=[("active", "#94A3B8"), ("pressed", "#64748B")])
     style.configure("Horizontal.TScrollbar", background=SCROLLBAR_THUMB, troughcolor=SCROLLBAR_TRACK,
                     bordercolor=SCROLLBAR_TRACK, lightcolor=SCROLLBAR_TRACK,
                     darkcolor=SCROLLBAR_TRACK, arrowcolor=MUTED)

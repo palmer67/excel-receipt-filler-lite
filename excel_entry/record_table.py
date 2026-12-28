@@ -17,7 +17,7 @@ from .ui_kit import rounded_photo
 
 ROW_PAD = 12          # 单元格左右内边距
 CHIP_HEIGHT = 21      # 状态色块高度
-ROW_HOVER = "#F7F7EF"  # 行悬停：比控件悬停更淡，避免和选中色混淆
+ROW_HOVER = "#F8FAFC"  # 行悬停：比控件悬停更淡，避免和选中色混淆
 
 # key, 表头, 基准列宽, 是否吸收剩余宽度, 对齐
 COLUMNS = (
@@ -34,7 +34,7 @@ COLUMNS = (
 # 只有需要注意的状态才配底块，正常态用纯文字，避免整列色块压住表格。
 STATUS_STYLES = {
     "ready": (None, SUCCESS_TEXT),
-    "exported": (None, "#4A5148"),
+    "exported": (None, MUTED),
     "pending": (WARNING_BG, WARNING_TEXT),
     "mapping": (WARNING_BG, WARNING_TEXT),
     "failed": (DANGER_BG, DANGER_TEXT),
