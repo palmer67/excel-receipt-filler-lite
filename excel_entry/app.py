@@ -480,8 +480,8 @@ class App(tk.Tk):
         self.current_page = "batch"
         self.page_labels: dict[str, tk.Label] = {}
         self.page_underlines: dict[str, tk.Frame] = {}
-        # 精简版不提供「图片 / PDF 提取」；页签顺序：缴费明细批量、PDF 叠图、回单模板填写
-        for key, text in (("batch", "缴费明细批量"), ("stamp", "PDF 叠图"), ("fill", "回单模板填写")):
+        # 不提供「图片 / PDF 提取」；页签顺序：明细批量导出、PDF 盖章加图、回单批量导出
+        for key, text in (("batch", "明细批量导出"), ("stamp", "PDF 盖章加图"), ("fill", "回单批量导出")):
             holder = tk.Frame(header_inner, bg=HEADER_BG)
             holder.pack(side="left", padx=(0, 24))
             label = tk.Label(holder, text=text, bg=HEADER_BG, fg=MUTED,
@@ -529,7 +529,7 @@ class App(tk.Tk):
         self._build_batch_detail_tab()
         # 批次标题：只在有记录时出现，空表交给中间的空状态引导
         self.batch_area = tk.Frame(self.fill_tab, bg=WINDOW_BG)
-        self.batch_name = tk.StringVar(value="开始填写回单")
+        self.batch_name = tk.StringVar(value="回单批量导出")
         tk.Label(self.batch_area, textvariable=self.batch_name, bg=WINDOW_BG, fg=TEXT_STRONG,
                  font=(FONT_FAMILY, 15, "bold")).pack(side="left")
         self.export_button = Button(self.batch_area, text="批量导出…", command=self.export_batch,
@@ -559,7 +559,7 @@ class App(tk.Tk):
         self.table.pack(fill="both", expand=True)
         # 空状态浮在页面上，不套白面板：一整块空白板会让中间那组引导显得悬空
         self.empty_state = tk.Frame(self.fill_tab, bg=WINDOW_BG)
-        tk.Label(self.empty_state, text="开始填写回单", bg=WINDOW_BG, fg=TEXT_STRONG,
+        tk.Label(self.empty_state, text="回单批量导出", bg=WINDOW_BG, fg=TEXT_STRONG,
                  font=(FONT_FAMILY, 15, "bold")).pack(pady=(0, 6))
         tk.Label(self.empty_state, text="导入整理好的客户 Excel，或打开上次的工作进度继续。",
                  bg=WINDOW_BG, fg=MUTED, font=BODY_FONT).pack(pady=(0, 16))
@@ -626,10 +626,10 @@ class App(tk.Tk):
 
         self._page_header(
             self.stamp_tab,
-            "PDF 叠图",
-            "给 PDF 批量叠上公章和二维码；套用险种预设一键定位，换公司只需换图片。",
+            "PDF 盖章加图",
+            "给 PDF 批量加上公章和二维码；套用险种预设一键定位，换公司只需换图片。",
             "坐标与尺寸单位均为毫米，原点位于页面左上角。页码留空 = 每页都放，填数字 = 只放该页（例如二维码只在第 1 页）；"
-            "勾选「文字下」= 图片放在文字下层不遮字，取消勾选 = 图片盖在文字/表格线上方。预设可叠加后按「开始叠图」输出到新目录，"
+            "勾选「文字下」= 图片放在文字下层不遮字，取消勾选 = 图片盖在文字/表格线上方。预设可叠加后按「开始盖章加图」输出到新目录，"
             "不会修改源 PDF。")
 
         body = tk.Frame(self.stamp_tab, bg=WINDOW_BG)
@@ -730,7 +730,7 @@ class App(tk.Tk):
         _c3, c3 = self._card(left, "叠加图片（坐标单位 mm）", expand=True)
         actions_row = tk.Frame(c3, bg=PANEL_BG)
         actions_row.pack(fill="x", pady=(0, 8))
-        Button(actions_row, text="开始叠图", command=self.run_stamp, kind="primary",
+        Button(actions_row, text="开始盖章加图", command=self.run_stamp, kind="primary",
                bg=PANEL_BG, height=32, padx=20).pack(side="left")
         Button(actions_row, text="添加图片", command=self.add_stamp_row, kind="secondary",
                bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(8, 0))
@@ -954,7 +954,7 @@ class App(tk.Tk):
         self._refresh_stamp_preset_role_pickers()
         self.schedule_stamp_preview()
         self.save_stamp_settings()
-        self.status.set(f"已套用「{label}」叠图位置预设（共 {len(rows)} 行；要换章/二维码直接在上面改对应那项的图）")
+        self.status.set(f"已套用「{label}」位置预设（共 {len(rows)} 行；要换章/二维码直接在上面改对应那项的图）")
 
     def choose_stamp_pdf_dir(self):
         directory = filedialog.askdirectory(parent=self, title="选择包含 PDF 的文件夹")
@@ -1077,7 +1077,7 @@ class App(tk.Tk):
             except (ValueError, TypeError):
                 continue
         if not has_overlay:
-            label += " · 填好图片与宽/高后显示叠图效果"
+            label += " · 填好图片与宽/高后显示盖章加图效果"
         try:
             box = getattr(self, "stamp_preview_box", None)
             box_w = box.winfo_width() if box is not None else 0
@@ -1114,7 +1114,7 @@ class App(tk.Tk):
                 pass
 
         win = tk.Toplevel(self)
-        win.title("叠图放置预览（大图 · Ctrl+滚轮缩放 · 拖动平移）")
+        win.title("盖章加图放置预览（大图 · Ctrl+滚轮缩放 · 拖动平移）")
         screen_w, screen_h = win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry(f"{min(1220, screen_w - 80)}x{min(880, screen_h - 100)}")
         win.minsize(820, 560)
@@ -1294,7 +1294,7 @@ class App(tk.Tk):
         try:
             normalize_overlay_configs(config["overlays"])
         except ValueError as exc:
-            show_warning("叠图参数有误", str(exc), parent=self)
+            show_warning("盖章加图参数有误", str(exc), parent=self)
             return
         source, output = Path(config["pdf_dir"]).resolve(), Path(config["output_dir"]).resolve()
         if not source.exists():
@@ -1320,9 +1320,9 @@ class App(tk.Tk):
                 pages = f"只叠加第 {result['page_number']} 页，共叠加 {result['stamped_pages']} 页"
             elif result["page_mode"] == "mixed":
                 pages = f"共叠加 {result['stamped_pages']} 页（每张图按各自设置的页数）"
-            self.status.set(f"叠图成功 {result['success']}；失败 {result['failed']}；"
+            self.status.set(f"处理成功 {result['success']} 份；失败 {result['failed']} 份；"
                             f"叠加 {result['stamped_pages']} 页。输出：{result['output_dir']}")
-            message = (f"叠图成功 {result['success']} 份，失败 {result['failed']} 份；{pages}。\n"
+            message = (f"处理成功 {result['success']} 份，失败 {result['failed']} 份；{pages}。\n"
                        f"输出目录：{result['output_dir']}")
             if result["cancelled"]:
                 message += f"\n已取消，剩余 {result['cancelled']} 份未处理。"
@@ -1333,14 +1333,14 @@ class App(tk.Tk):
                 if len(failures) > 8:
                     message += f"\n… 另有 {len(failures) - 8} 份失败"
             if failures or result["cancelled"]:
-                show_warning("叠图结果", message, parent=self)
+                show_warning("盖章加图结果", message, parent=self)
             else:
-                show_info("叠图结果", message, parent=self)
+                show_info("盖章加图结果", message, parent=self)
 
         self.run_job(work, complete)
 
     def _build_batch_detail_tab(self):
-        """「缴费明细批量」页签：卡片式分区、默认首页，先校验再导出。"""
+        """「明细批量导出」页签：卡片式分区、默认首页，先校验再导出。"""
         self.batch_input_dir = tk.StringVar(value="")
         self.batch_output_dir = tk.StringVar(value="")
         self.batch_recursive = tk.BooleanVar(value=True)
@@ -1352,7 +1352,7 @@ class App(tk.Tk):
 
         self._page_header(
             self.batch_detail_tab,
-            "缴费明细批量",
+            "明细批量导出",
             "一个源 Excel 生成一份标准缴费明细表；自动识别险种与单位信息，双击行可核对修改。",
             "功能说明：按文件名 / 文件夹名自动识别养老、工伤、医保、生育模板，自动从源表表头提取单位名称、社保编码/单位编号、"
             "经办/打印日期、险种类型、缴费期间等。双击任意行（或选中后点右侧「查看 / 编辑单位信息」）可查看提取值并修改，"
@@ -1864,7 +1864,7 @@ class App(tk.Tk):
         self.page_labels[key].configure(fg=ACCENT if entering else MUTED)
 
     def switch_page(self, key):
-        """切换可见页签：缴费明细批量 / PDF 叠图 / 回单模板填写（精简版不再提供图片/PDF提取页）。"""
+        """切换可见页签：明细批量导出 / PDF 盖章加图 / 回单批量导出（不再提供图片/PDF提取页）。"""
         if key == "convert" or key not in ("batch", "stamp", "fill"):
             key = "batch"
         self.current_page = key
@@ -3074,7 +3074,7 @@ class App(tk.Tk):
             # 有记录就一定不是空表：手动新增或页面转来的记录没有来源文件名，
             # 这时回落到「当前批次」，不能退回空状态那句「开始填写回单」
             return "当前批次"
-        return "开始填写回单"
+        return "回单批量导出"
 
     def refresh_records(self):
         self.update_template_hint()
