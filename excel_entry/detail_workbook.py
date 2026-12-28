@@ -21,7 +21,8 @@ from openpyxl.utils import column_index_from_string, get_column_letter, range_bo
 from openpyxl.utils.cell import coordinate_from_string
 
 from .domain import mapped_values, unique_file
-from .pdf_export import convert_excel_to_pdf, normalize_hairline_strokes, trim_pdf_pages
+from .pdf_export import (convert_excel_to_pdf, finalize_pdf_layout,
+                         normalize_hairline_strokes, trim_pdf_pages)
 from .workbooks import fit_font_size
 
 # 数字格式里含这些标记的单元格按数值写入（openpyxl 直接写 Decimal），其余按文本：
@@ -415,9 +416,9 @@ def finalize_detail_pdf(pdf_path, expected_pages: int, page_size: dict | None = 
     """校验 PDF 页数，并把表格线统一成 0.5pt、按模板裁纸；页数不符抛 ValueError。"""
     pdf_path = Path(pdf_path)
     _validate_detail_pdf(pdf_path, expected_pages)
-    normalize_hairline_strokes(pdf_path)
-    if isinstance(page_size, dict):
-        trim_pdf_pages(pdf_path, page_size.get("width_pt"), page_size.get("height_pt"))
+    width_pt, height_pt = (page_size.get("width_pt"), page_size.get("height_pt")) \
+        if isinstance(page_size, dict) else (None, None)
+    finalize_pdf_layout(pdf_path, width_pt, height_pt)
     return pdf_path
 
 

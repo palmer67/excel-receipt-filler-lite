@@ -20,8 +20,11 @@ from datetime import date, datetime, time
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import csv
+import queue as queue_module
 import re
+import shutil
 import tempfile
+import threading
 
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
@@ -630,18 +633,77 @@ def revalidate_batch(items: list[BatchDetailItem]) -> list[BatchDetailItem]:
     return items
 
 
+def _read_xml_merges(path: Path, sheet_title: str, max_row: int = 60):
+    """直接从 xlsx 压缩包内的 worksheet XML 解析 mergeCell（不用加载全表样式单元格 DOM）。"""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from openpyxl.worksheet.cell_range import CellRange
+
+    main_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rid_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    with zipfile.ZipFile(path) as archive:
+        wb_root = ET.fromstring(archive.read("xl/workbook.xml"))
+        target_rid = first_rid = None
+        for node in wb_root.iter(f"{main_ns}sheet"):
+            rid = node.attrib.get(rid_attr)
+            if first_rid is None:
+                first_rid = rid
+            if node.attrib.get("name") == sheet_title:
+                target_rid = rid
+                break
+        target_rid = target_rid or first_rid
+        if not target_rid:
+            return []
+        rel_root = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+        target_part = ""
+        for rel in rel_root:
+            if rel.attrib.get("Id") == target_rid:
+                target_part = rel.attrib.get("Target") or ""
+                break
+        if not target_part:
+            return []
+        part_path = target_part.lstrip("/")
+        if not part_path.startswith("xl/"):
+            part_path = "xl/" + part_path
+        xml_bytes = archive.read(part_path)
+    merges = []
+    for match in re.finditer(rb'<(?:[\w.]+:)?mergeCell\b[^>]*\bref="([^"]+)"', xml_bytes):
+        cell_range = CellRange(match.group(1).decode("ascii"))
+        if cell_range.min_row <= max_row:
+            merges.append(cell_range)
+    return merges
+
+
 def _load_values_and_merges(path: Path, sheet_name: str | None = None):
-    """读取工作表全部缓存值与合并单元格范围（用于表头定位，兼容换公司行/列偏移）。"""
-    book = load_workbook(path, data_only=True, read_only=False)
+    """读取工作表全部缓存值与合并单元格范围（用于表头定位，兼容换公司行/列偏移）。
+
+    优先只读流式取值 + 轻量 XML 解析合并区，省去普通模式为全表建样式对象的开销；
+    非常规结构下回退到普通模式读取，结果保持一致。
+    """
     try:
-        ws = book[sheet_name] if sheet_name and sheet_name in book.sheetnames else book.worksheets[0]
-        rows = [list(row) for row in ws.iter_rows(values_only=True)]
-        width = max([len(row) for row in rows] + [ws.max_column or 0, 1])
+        book = load_workbook(path, data_only=True, read_only=True)
+        try:
+            ws = book[sheet_name] if sheet_name and sheet_name in book.sheetnames else book.worksheets[0]
+            title = ws.title
+            max_column = getattr(ws, "max_column", 0) or 0
+            rows = [list(row) for row in ws.iter_rows(values_only=True)]
+        finally:
+            book.close()
+        width = max([len(row) for row in rows] + [max_column, 1])
         values = [list(row) + [None] * (width - len(row)) for row in rows]
-        merges = [mr for mr in ws.merged_cells.ranges if mr.min_row <= 60]
-        return ws.title, values, merges
-    finally:
-        book.close()
+        merges = _read_xml_merges(Path(path), title, 60)
+        return title, values, merges
+    except Exception:
+        book = load_workbook(path, data_only=True, read_only=False)
+        try:
+            ws = book[sheet_name] if sheet_name and sheet_name in book.sheetnames else book.worksheets[0]
+            rows = [list(row) for row in ws.iter_rows(values_only=True)]
+            width = max([len(row) for row in rows] + [ws.max_column or 0, 1])
+            values = [list(row) + [None] * (width - len(row)) for row in rows]
+            merges = [mr for mr in ws.merged_cells.ranges if mr.min_row <= 60]
+            return ws.title, values, merges
+        finally:
+            book.close()
 
 
 def _span_at(merges, row_1based: int, col_0based: int) -> tuple[int, int]:
@@ -1047,35 +1109,22 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
 
     results: list[dict] = []
     total = len(items)
-    # 整个批次复用同一个 WPS/Excel COM 会话（约 0.3 秒/份）；逐份 DispatchEx 既慢又容易卡在 Quit。
-    converter = None
-    converter_error = ""
     with tempfile.TemporaryDirectory(prefix="detail_batch_pdf_") as tmp_dir:
         work_dir = Path(tmp_dir)
-        try:
+        if not want_pdf:
             for index, item in enumerate(items, 1):
                 if cancel_event is not None and cancel_event.is_set():
-                    for rest in items[index - 1:]:
-                        results.append(_cancelled_result(rest))
+                    results.extend(_cancelled_result(rest) for rest in items[index - 1:])
                     break
                 if progress is not None:
                     progress(f"正在导出第 {index}/{total} 份：{item.template_name} {item.period}")
-                xlsx_target = (directory if want_xlsx else work_dir) / f"{item.output_stem}.xlsx"
+                xlsx_target = directory / f"{item.output_stem}.xlsx"
                 pdf_target = directory / f"{item.output_stem}.pdf"
-                record = {"relative": item.relative, "template": item.template_name, "period": item.period,
-                          "rows": item.rows_count, "amount": item.amount, "pages": item.pages,
-                          "stem": item.output_stem, "xlsx": "", "pdf": "", "status": "失败", "reason": ""}
-                # 第一步：生成 xlsx 并核对行数、页数（不通过就整单失败，删掉半成品）
+                record = _base_export_record(item)
                 try:
-                    rows = effective_rows(item)
-                    summary = build_detail_workbook(rows, item.config, item.template_path, xlsx_target,
-                                                    dict(item.meta))
-                    if int(summary.get("rows", -1)) != item.rows_count:
-                        raise ValueError(f"导出行数不符：期望 {item.rows_count} 条，实际 {summary.get('rows')} 条")
-                    if int(summary.get("pages", -1)) != item.pages:
-                        raise ValueError(f"导出页数不符：期望 {item.pages} 页，实际 {summary.get('pages')} 页")
-                    if want_xlsx:
-                        record["xlsx"] = xlsx_target.name
+                    _build_checked_xlsx(item, xlsx_target)
+                    record["xlsx"] = xlsx_target.name
+                    record["status"] = "成功"
                 except Exception as exc:
                     record["status"], record["reason"] = "失败", str(exc)
                     for target in (xlsx_target, pdf_target):
@@ -1083,69 +1132,12 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
                             target.unlink(missing_ok=True)
                         except OSError:
                             pass
-                    results.append(record)
-                    continue
-                if not want_pdf:
-                    record["status"] = "成功"
-                    results.append(record)
-                    continue
-                # 第二步：转 PDF，校验页数后统一线宽/裁纸；页数不对最多重转 3 次
-                if converter is None and not converter_error:
-                    converter = PdfConverter()
-                    try:
-                        converter.open()
-                    except Exception as exc:
-                        converter_error = str(exc)
-                if converter_error:
-                    record["status"], record["reason"] = "PDF失败", converter_error
-                    results.append(record)
-                    continue
-                pdf_path = None
-                last_error = ""
-                for _attempt in range(3):
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    try:
-                        candidate = converter.export(xlsx_target, pdf_target)
-                    except Exception as exc:
-                        last_error = str(exc)
-                        # COM 会话可能已失效：重启一次，换新实例继续本份
-                        try:
-                            converter.close()
-                            converter.open()
-                        except Exception as reopen_exc:
-                            converter_error = str(reopen_exc)
-                            break
-                        continue
-                    try:
-                        finalize_detail_pdf(candidate, item.pages, item.config.get("pdf_page"))
-                        pdf_path = Path(candidate)
-                        last_error = ""
-                        break
-                    except ValueError as exc:
-                        last_error = str(exc)
-                        try:
-                            Path(candidate).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    except Exception as exc:
-                        last_error = str(exc)
-                        try:
-                            Path(candidate).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        break
-                if pdf_path is not None and not last_error:
-                    record["pdf"], record["status"] = pdf_path.name, "成功"
-                elif cancel_event is not None and cancel_event.is_set():
-                    record["status"], record["reason"] = "已取消", "任务已取消"
-                else:
-                    record["status"] = "PDF失败"
-                    record["reason"] = last_error or converter_error or "PDF 生成失败"
                 results.append(record)
-        finally:
-            if converter is not None:
-                converter.close()
+        else:
+            # 单 WPS/Excel 实例 + 前后台流水线：后台提前生成后续 xlsx，当前线程顺序转 PDF。
+            # 多开 WPS 实例并发导 PDF 实测会出现页数翻倍/串配置，因此只用一个 COM 会话。
+            results = _export_pdf_pipeline(items, directory, work_dir, want_xlsx=want_xlsx,
+                                           progress=progress, cancel_event=cancel_event)
 
     report = write_batch_report(directory, results)
     success = sum(1 for result in results if result["status"] == "成功")
@@ -1153,3 +1145,163 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
     cancelled = sum(1 for result in results if result["status"] == "已取消")
     return {"results": results, "directory": str(directory), "report": str(report),
             "total": total, "success": success, "failed": failed, "cancelled": cancelled}
+
+
+def _base_export_record(item: BatchDetailItem) -> dict:
+    return {"relative": item.relative, "template": item.template_name, "period": item.period,
+            "rows": item.rows_count, "amount": item.amount, "pages": item.pages,
+            "stem": item.output_stem, "xlsx": "", "pdf": "", "status": "失败", "reason": ""}
+
+
+def _build_checked_xlsx(item: BatchDetailItem, xlsx_target: Path):
+    rows = effective_rows(item)
+    summary = build_detail_workbook(rows, item.config, item.template_path, xlsx_target,
+                                    dict(item.meta))
+    if int(summary.get("rows", -1)) != item.rows_count:
+        raise ValueError(f"导出行数不符：期望 {item.rows_count} 条，实际 {summary.get('rows')} 条")
+    if int(summary.get("pages", -1)) != item.pages:
+        raise ValueError(f"导出页数不符：期望 {item.pages} 页，实际 {summary.get('pages')} 页")
+
+
+def _export_pdf_pipeline(items: list[BatchDetailItem], directory: Path, work_dir: Path, *,
+                         want_xlsx: bool, progress, cancel_event) -> list[dict]:
+    """后台线程生产 xlsx、调用线程独占一个 COM 会话顺序导出 PDF。
+
+    - 生成的中间 xlsx 一律先放系统临时目录 work_dir，需要保留 xlsx 时再复制到输出目录；
+    - 取消时未进入转换的队列项清理预生成的 xlsx 并标「已取消」，转换器统一在本线程关闭；
+    - 结果按原始序号回填，核对表顺序与界面列表一致。
+    """
+    total = len(items)
+    slots: list[dict | None] = [None] * total
+    pdf_queue: queue_module.Queue = queue_module.Queue()
+    producer_errors: list[Exception] = []
+
+    def cancel_pending(index: int, record: dict, work_xlsx: Path, pdf_target: Path):
+        for target in (work_xlsx, pdf_target):
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if record.get("xlsx"):
+            try:
+                (directory / f"{record['stem']}.xlsx").unlink(missing_ok=True)
+            except OSError:
+                pass
+        slots[index] = _cancelled_result(items[index])
+
+    def producer():
+        try:
+            for index, item in enumerate(items):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if progress is not None:
+                    progress(f"正在导出第 {index + 1}/{total} 份：{item.template_name} {item.period}")
+                record = _base_export_record(item)
+                work_xlsx = work_dir / f"{index}_{item.output_stem}.xlsx"
+                xlsx_target = directory / f"{item.output_stem}.xlsx"
+                pdf_target = directory / f"{item.output_stem}.pdf"
+                try:
+                    _build_checked_xlsx(item, work_xlsx)
+                    if want_xlsx:
+                        shutil.copy2(work_xlsx, xlsx_target)
+                        record["xlsx"] = xlsx_target.name
+                except Exception as exc:
+                    record["status"], record["reason"] = "失败", str(exc)
+                    for target in (work_xlsx, xlsx_target, pdf_target):
+                        try:
+                            target.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    slots[index] = record
+                    continue
+                pdf_queue.put((index, work_xlsx, pdf_target, record))
+        finally:
+            pdf_queue.put(None)
+
+    def run_producer():
+        try:
+            producer()
+        except Exception as exc:
+            producer_errors.append(exc)
+            pdf_queue.put(None)
+
+    converter = None
+    converter_error = ""
+    worker = threading.Thread(target=run_producer, name="detail-xlsx-producer", daemon=True)
+    worker.start()
+    try:
+        while True:
+            entry = pdf_queue.get()
+            if entry is None:
+                break
+            index, work_xlsx, pdf_target, record = entry
+            item = items[index]
+            if cancel_event is not None and cancel_event.is_set():
+                cancel_pending(index, record, work_xlsx, pdf_target)
+                continue
+            # 第一步（后台已完成）→ 这里只负责 PDF：复用同一个 COM 会话，页数不对最多重转 3 次
+            if converter is None and not converter_error:
+                converter = PdfConverter()
+                try:
+                    converter.open()
+                except Exception as exc:
+                    converter_error = str(exc)
+            if converter_error:
+                record["status"], record["reason"] = "PDF失败", converter_error
+                slots[index] = record
+                continue
+            pdf_path = None
+            last_error = ""
+            for _attempt in range(3):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                try:
+                    candidate = converter.export(work_xlsx, pdf_target)
+                except Exception as exc:
+                    last_error = str(exc)
+                    # COM 会话可能已失效：重启一次，换新实例继续本份
+                    try:
+                        converter.close()
+                        converter.open()
+                    except Exception as reopen_exc:
+                        converter_error = str(reopen_exc)
+                        break
+                    continue
+                try:
+                    finalize_detail_pdf(candidate, item.pages, item.config.get("pdf_page"))
+                    pdf_path = Path(candidate)
+                    last_error = ""
+                    break
+                except ValueError as exc:
+                    last_error = str(exc)
+                    try:
+                        Path(candidate).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                except Exception as exc:
+                    last_error = str(exc)
+                    try:
+                        Path(candidate).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    break
+            if pdf_path is not None and not last_error:
+                record["pdf"], record["status"] = pdf_path.name, "成功"
+            elif cancel_event is not None and cancel_event.is_set():
+                cancel_pending(index, record, work_xlsx, pdf_target)
+                continue
+            else:
+                record["status"] = "PDF失败"
+                record["reason"] = last_error or converter_error or "PDF 生成失败"
+            slots[index] = record
+    finally:
+        worker.join(timeout=30)
+        if converter is not None:
+            converter.close()
+
+    if producer_errors:
+        raise producer_errors[0]
+    for index, item in enumerate(items):
+        if slots[index] is None:
+            slots[index] = _cancelled_result(item)
+    return [slot for slot in slots if slot is not None]

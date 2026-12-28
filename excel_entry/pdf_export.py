@@ -191,6 +191,67 @@ def trim_pdf_pages(pdf_path, width_pt=None, height_pt=None) -> bool:
             document.close()
 
 
+def finalize_pdf_layout(pdf_path, width_pt=None, height_pt=None) -> bool:
+    """一次打开与保存同时完成表格线 0.5pt 归一与页面尺寸裁剪（有改动才写盘）。
+
+    与先调 normalize_hairline_strokes 再调 trim_pdf_pages 效果一致，但避免对同一
+    PDF 连续做两轮完整垃圾回收/压缩重写（省一次读写与压缩开销）。
+    """
+    try:
+        import pymupdf
+    except ImportError:
+        return False
+    pdf_path = Path(pdf_path)
+    try:
+        document = pymupdf.open(pdf_path)
+    except Exception:
+        return False
+    number = f"{HAIRLINE_PDF_WIDTH_PT:g}".encode("ascii")
+    temporary = pdf_path.with_name(pdf_path.name + ".__finalize_tmp__.pdf")
+    try:
+        line_changed = False
+        for page in document:
+            for xref in page.get_contents():
+                data = document.xref_stream(xref)
+                updated, count = _ZERO_WIDTH_RE.subn(
+                    lambda match: number + match.group(1) + b"w", data)
+                updated, rect_count = _FILL_RECT_RE.subn(
+                    lambda match: _shrink_fill_rect(match, HAIRLINE_PDF_WIDTH_PT), updated)
+                if (count or rect_count) and updated != data:
+                    document.update_stream(xref, updated)
+                    line_changed = True
+
+        box_changed = False
+        if width_pt or height_pt:
+            for page in document:
+                if page.rotation:
+                    continue
+                rect = page.rect
+                target_w, target_h = rect.width, rect.height
+                if width_pt and float(width_pt) < rect.width - 0.01:
+                    target_w = float(width_pt)
+                if height_pt and float(height_pt) < rect.height - 0.01:
+                    target_h = float(height_pt)
+                if abs(target_w - rect.width) < 0.01 and abs(target_h - rect.height) < 0.01:
+                    continue
+                left = (rect.width - target_w) / 2.0
+                page.set_mediabox(pymupdf.Rect(left, 0.0, left + target_w, target_h))
+                box_changed = True
+
+        if not (line_changed or box_changed):
+            return False
+        document.save(str(temporary), garbage=3, deflate=True)
+        document.close()
+        os.replace(temporary, pdf_path)
+        return True
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        return False
+    finally:
+        if not document.is_closed:
+            document.close()
+
+
 class PdfConverter:
     """可复用的 WPS 表格（或 Microsoft Excel）COM 会话：启动一次，逐份转 PDF。
 
