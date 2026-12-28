@@ -674,3 +674,140 @@ def test_app_job_watchdog_recovers_dead_thread_and_cancel_timeout(monkeypatch):
     fake._cancel_requested_at = time_module.monotonic() - 20.0
     App._check_job_watchdog(fake)
     assert aborted == [1] and fake.busy is False and len(ended) == 2
+
+
+def write_yuejian_injury_source(path: Path, month=5, count=6):
+    """模拟悦健工伤源表：表头第 9 行、子表头第 10 行、数据第 11 行起，G:H 合并为缴费金额，日期带空格。"""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws["E1"] = f"  2026年{month:02d}月至2026年{month:02d}月社会保险缴费明细表"
+    ws["A3"] = "     文件检验码：7CEDDFB7EBE946A8A0410144E632FF41"
+    ws["A6"] = "社保编码： 202101266784"
+    ws["K6"] = "  经办日期：   2026 年 06 月 01 日"
+    ws["A7"] = "单位名称： 福建省悦健护理用品有限公司"
+    ws["K7"] = "  险种类型：   企业养老  [   ] 工伤保险 [√]"
+    top = {"A": "序号", "B": "居民身份证号码", "C": "姓名", "D": "本期正常\n实缴月数",
+           "E": "本期正常缴费基\n数", "F": "险种类型", "G": "缴费金额", "I": "本期补缴\n月数",
+           "J": "本期补\n缴基数", "K": "本期政策\n性月数", "L": "本期政\n策性基\n数",
+           "M": "本期缴费\n月数合计", "N": "本期缴费基数合\n计"}
+    for col, val in top.items():
+        ws[f"{col}9"] = val
+    for col in ("A", "B", "C", "D", "E", "F", "I", "J", "K", "L", "M", "N"):
+        ws.merge_cells(f"{col}9:{col}10")
+    ws.merge_cells("G9:H9")
+    ws["G10"], ws["H10"] = "单位", "个人"
+    total_u = Decimal("0")
+    total_p = Decimal("0")
+    for i in range(1, count + 1):
+        u, p = Decimal("50.00") + i * 10, Decimal("20.00") + i * 5  # 单位与个人金额非 0 且不同
+        total_u += u
+        total_p += p
+        vals = [i, f"35058319910212{600+i:04d}", f"员工{i}", 1, 6700, "工伤保险", u, p, 0, 0, 0, 0, 1, 6700]
+        for c, v in enumerate(vals, 1):
+            ws.cell(10 + i, c, v)
+    tr = 11 + count
+    ws.cell(tr, 1, "合计")
+    for c, v in {4: count, 5: 6700 * count, 7: float(total_u), 8: float(total_p),
+                 9: 0, 10: 0, 11: 0, 12: 0, 13: count, 14: 6700 * count}.items():
+        ws.cell(tr, c, v)
+    ws.cell(tr, 8, float(total_p) + 1e-10)  # 源表 Excel 浮点尾差
+    ws.cell(tr + 2, 1, "缴费单位负责人：     福建省悦健护理用品有限公司")
+    ws.parent.save(path)
+    return count, total_u, total_p
+
+
+def test_scan_shifted_header_and_merged_columns_yuejian_style(tmp_path):
+    templates = template_map()
+    cfg, tpl = templates["工伤缴费明细"]
+    f = tmp_path / "悦健2026年05月工伤保险缴费明细表GH.xlsx"
+    count, total_u, total_p = write_yuejian_injury_source(f)
+    item = detail_batch.scan_detail_file(f, f.name, cfg, tpl)
+    assert item.ok, item.errors
+    assert item.first_row == 11 and item.rows_count == count
+    assert item.meta["单位名称"] == "福建省悦健护理用品有限公司"
+    assert item.meta["社保编码"] == "202101266784"
+    assert item.meta["经办日期"] == "2026年06月01日"
+    assert item.meta["险种类型"] == "企业养老[ ]工伤保险[√]"
+    assert item.meta["缴费期间"] == "2026年05月至2026年05月"
+    assert item.meta["文件检验码"].startswith("7CEDDFB7EB")
+    rows = detail_batch.effective_rows(item)
+    assert rows[0]["本期单位缴费金额"] == "60.00" or Decimal(rows[0]["本期单位缴费金额"]) == Decimal("60.00")
+    assert sum(Decimal(r["本期个人缴费金额"]) for r in rows) == total_p
+    assert sum(Decimal(r["本期单位缴费金额"]) for r in rows) == total_u
+
+
+def test_medical_mixed_kinds_filtered_and_period_override_fixes_filename(tmp_path):
+    templates = template_map()
+    cfg, tpl = templates["医保缴费明细"]
+    wb = Workbook()
+    ws = wb.active
+    ws["E6"] = None
+    headers = {2: "人员姓名", 3: "证件号码", 4: "人员类型", 5: "险种类型", 6: "费款所属\n期",
+               7: "账目年月", 8: "单位缴费基\n数", 9: "职工基本医疗保险缴费", 11: "缴费总金额", 12: "划拨金额"}
+    for c, v in headers.items():
+        ws.cell(6, c, v)
+    ws.merge_cells("I6:J6")
+    ws.cell(7, 9, "单位实缴金额")
+    ws.cell(7, 10, "个人实缴金额")
+    ws.cell(4, 1, "单位编号：35050000000000323000")
+    ws.cell(4, 5, "单位名称：福建省悦健护理用品有限公司")
+    # 3 人 × 3 险种（医疗、大额、生育）交错，文件名却是 09 月、表内所属期误写 202608
+    r = 8
+    for person in range(1, 4):
+        for kind, u, p in (("职工基本医疗保", "100", "50"), ("大额医疗费用补", "0", "0"), ("生育保险", "30", "0")):
+            vals = {1: r - 7, 2: f"员工{person}", 3: f"35058319910212{600+person:04d}", 4: "职工在职",
+                    5: kind, 6: "202608", 7: "202608-202608", 8: 6700, 9: float(u), 10: float(p),
+                    11: float(u) + float(p), 12: float(p)}
+            for c, v in vals.items():
+                ws.cell(r, c, v)
+            r += 1
+    ws.cell(r, 1, "合计：")
+    ws.cell(r, 11, 390.0)  # 3 * (150 + 0 + 30) 混合合计
+    ws.cell(r + 4, 9, "打印日期:          2026年09月01日")
+    f = tmp_path / "悦健2026年09月医保保险缴费明细表GH.xlsx"
+    wb.save(f)
+
+    item = detail_batch.scan_detail_file(f, f.name, cfg, tpl)
+    # 混合行已过滤只留 3 行基本医疗；但表内所属期 202608 与文件名 09 月不符被拦截
+    assert item.rows_count == 3 and item.amount == "450.00", (item.rows_count, item.amount, item.errors)
+    assert any("文件名里的月份 202609 与表内费款所属期 202608 不一致" in e for e in item.errors)
+    assert item.warnings and any("已只保留职工基本医疗 3 行（剔除 6 行）" in w for w in item.warnings)
+    # 修改费款所属期为 202609 后所有校验通过，账目年月同步，序号保持 1..3
+    detail_batch.apply_item_overrides(item, {"费款所属期": "202609"})
+    assert item.ok, item.errors
+    assert item.period_code == "202609" and item.output_stem == "医保缴费明细_202609"
+    rows = detail_batch.effective_rows(item)
+    assert [r["序号"] for r in rows] == ["1", "2", "3"]
+    assert all(r["账目年月"] == "202609-202609" for r in rows)
+
+
+def test_misaligned_merged_label_finds_actual_data_column(tmp_path):
+    cfg, tpl = template_map()["生育缴费明细"]
+    wb = Workbook()
+    ws = wb.active
+    ws["A1"] = "医疗保险缴费明细表"
+    ws["A3"] = "单位编号：3505000000001   单位名称：测试公司"
+    # 标签写在 B4（B4:C4 合并），但数据实际落在 C 列；D4:E4 合并标签，数据在 E 列
+    ws["B4"], ws["D4"], ws["F4"], ws["G4"], ws["H4"], ws["I4"], ws["J4"], ws["K4"], ws["M4"], ws["N4"] = (
+        "人员姓名", "证件号码", "人员类型", "险种类型", "费款所属\n期", "账目年月",
+        "单位缴费基数", "职工基本医疗保险缴费", "缴费总金额", "划拨金额")
+    ws.merge_cells("B4:C4")
+    ws.merge_cells("D4:E4")
+    ws["K5"], ws["L5"] = "单位实缴金额", "个人实缴金额"
+    vals = {1: 1, 3: "张三", 5: "350583199102126611", 6: "职工在职", 7: "生育保险", 8: "202605",
+            9: "202605-202605", 10: 5000, 11: 25, 12: 0, 13: 25, 14: 0}
+    for c, v in vals.items():
+        ws.cell(6, c, v)
+    ws.cell(7, 1, "合计：")
+    ws.cell(7, 11, 25)
+    ws.cell(7, 12, 0)
+    ws.cell(7, 13, 25)
+    ws.cell(7, 14, 0)
+    ws.cell(10, 5, "打印日期: 2026年06月01日")
+    f = tmp_path / "悦健2026年05月生育保险缴费明细表GH.xlsx"
+    wb.save(f)
+    item = detail_batch.scan_detail_file(f, f.name, cfg, tpl)
+    assert item.ok, item.errors
+    rows = detail_batch.effective_rows(item)
+    assert rows[0]["人员姓名"] == "张三" and rows[0]["证件号码"] == "350583199102126611"

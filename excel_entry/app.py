@@ -1308,8 +1308,6 @@ class App(tk.Tk):
                 and "险种类型" in col_vals and base_rows:
             kinds = sorted({str(r.get("险种类型") or "").strip() for r in base_rows if str(r.get("险种类型") or "").strip()})
             row_ctx_parts.append(f"明细行险种类型：{'、'.join(kinds[:3]) or '（空）'}")
-        if "费款所属期" in col_vals and base_rows:
-            row_ctx_parts.append(f"费款所属期（明细行）：{item.period or '（空）'}")
         if row_ctx_parts:
             tk.Label(outer, text="　|　".join(row_ctx_parts) + "（随明细行自动带出）",
                      bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 9), anchor="w").pack(fill="x", pady=(0, 6))
@@ -1320,7 +1318,10 @@ class App(tk.Tk):
 
         entries = {}
         value_getters = {}
-        field_labels = {key: (label, is_meta) for key, label, is_meta in detail_batch.info_fields_for_config(item.config)}
+        editor_fields = list(detail_batch.info_fields_for_config(item.config))
+        if "费款所属期" in col_vals:
+            editor_fields.append(("费款所属期", "费款所属期（明细行）", False))
+        field_labels = {key: (label, is_meta) for key, label, is_meta in editor_fields}
 
         def refresh_labels():
             blank_labels = [label for key, (label, _is_m) in field_labels.items()
@@ -1333,8 +1334,7 @@ class App(tk.Tk):
                 status_label.configure(fg=DANGER_TEXT if not item.ok else SUCCESS_TEXT)
             stem_var.set(f"导出文件：{item.output_stem or '—'}.xlsx / .pdf")
 
-        for row_index, (key, label, is_meta) in enumerate(
-                detail_batch.info_fields_for_config(item.config)):
+        for row_index, (key, label, is_meta) in enumerate(editor_fields):
             var = tk.StringVar(value=detail_batch.current_field_value(item, key, is_meta))
             label_widget = tk.Label(grid, text=label, bg=DIALOG_BG, fg=TEXT,
                                     font=BODY_FONT, anchor="w", justify="left", wraplength=300)

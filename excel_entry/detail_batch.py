@@ -14,21 +14,24 @@
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import csv
 import re
 import tempfile
 
 from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 
 from .detail_workbook import (
     build_detail_workbook, compute_totals, detail_rows, finalize_detail_pdf, paginate_rows,
     summary_amount, to_decimal, total_marker_field,
 )
-from .excel_input import read_excel
+from .domain import Record
+from .excel_input import cell_value, read_excel, trailing_note_rows
 from .pdf_export import PdfConverter, abort_active_converters
 
 AUTO_TEMPLATE = "按文件名自动识别"
@@ -40,12 +43,14 @@ _TEMPLATE_KEYWORD_ALIASES = {"医保": ("医疗", "医保")}
 _ROW_KIND_KEYWORDS = {"医保": "医疗", "医疗": "医疗", "养老": "养老", "工伤": "工伤", "生育": "生育"}
 _ID_PATTERN = re.compile(r"^(?:\d{15}|\d{17}[\dXx])$")
 
+_DATE_RE = r"[0-9]{4}\s*年\s*[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*日|[0-9]{4}[-/.]\s*[0-9]{1,2}[-/.]\s*[0-9]{1,2}"
+
 _LABEL_PATTERNS = {
     "文件检验码": r"文件检验码\s*[：:]\s*([0-9A-Za-z]+)",
     "社保编码": r"社保编码\s*[：:]\s*([0-9A-Za-z]+)",
     "单位编号": r"单位编号\s*[：:]\s*([0-9A-Za-z]+)",
-    "经办日期": r"经办日期\s*[：:]\s*([0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日|[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2})",
-    "打印日期": r"打印日期\s*[：:]\s*([0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日|[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2})",
+    "经办日期": rf"经办日期\s*[：:]\s*({_DATE_RE})",
+    "打印日期": rf"打印日期\s*[：:]\s*({_DATE_RE})",
     "单位名称": r"单位名称\s*[：:]\s*(.+)$",
     "险种类型": r"险种类型\s*[：:]\s*(.+)$",
 }
@@ -76,6 +81,8 @@ class BatchDetailItem:
     first_row: int = 0
     last_row: int = 0
     source_total_values: dict = field(default_factory=dict)
+    expected_row_count: int | None = None
+    filter_note: str = ""
     missing_headers: list = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -107,9 +114,17 @@ def _text(value) -> str:
 
 
 def normalize_checkbox(text: str) -> str:
-    """把官方源表的「[ √]」「[  ]」规范成模板用的「[√]」「[ ]」。"""
-    normalized = re.sub(r"\[\s*[√✓✔]\s*\]", "[√]", str(text).strip())
-    return re.sub(r"\[\s*\]", "[ ]", normalized)
+    """把官方源表勾选文本规范成模板固定格式（去掉括号内外多余空格）：
+
+    「企业养老  [√] 工伤保险 [    ]」→「企业养老[√]工伤保险[ ]」。
+    """
+    compact = re.sub(r"\s+", "", str(text or ""))
+    compact = re.sub(r"\[(?:√|✓|✔)\]", "[√]", compact)
+    return compact.replace("[]", "[ ]")
+
+
+def _compact(value) -> str:
+    return re.sub(r"\s+", "", _text(value))
 
 
 def template_keywords(config: dict) -> tuple[str, ...]:
@@ -227,6 +242,13 @@ def extract_source_meta(rows, config: dict) -> dict[str, str]:
                 if text.endswith(suffix):
                     found = text[: -len(suffix)].strip()
                     break
+            if not found:
+                for text in texts:
+                    period_match = re.search(
+                        r"(\d{4}\s*年\s*\d{1,2}\s*月\s*(?:至|—|-|~)\s*\d{4}\s*年\s*\d{1,2}\s*月)", text)
+                    if period_match:
+                        found = re.sub(r"\s+", "", period_match.group(1))
+                        break
         if not found and pattern:
             regex = re.compile(pattern)
             for text in texts:
@@ -243,6 +265,8 @@ def extract_source_meta(rows, config: dict) -> dict[str, str]:
                     break
         if key == "险种类型" and found:
             found = normalize_checkbox(found)
+        if key in ("经办日期", "打印日期") and found:
+            found = re.sub(r"\s+", "", found)
         if found:
             meta[key] = found
     return meta
@@ -274,7 +298,7 @@ def _period_from_text(text: str) -> tuple[str, str] | None:
     if compact:
         code = text if compact.group(2) and compact.group(2) != compact.group(1) else compact.group(1)
         return text, code
-    months = re.findall(r"(\d{4})年(\d{1,2})月", text)
+    months = re.findall(r"(\d{4})\s*年\s*(\d{1,2})\s*月", text)
     if months:
         start = f"{months[0][0]}{int(months[0][1]):02d}"
         end = f"{months[1][0]}{int(months[1][1]):02d}" if len(months) > 1 else start
@@ -333,6 +357,7 @@ def effective_rows(item: BatchDetailItem) -> list[dict]:
 def revalidate_item(item: BatchDetailItem) -> BatchDetailItem:
     """基于已解析的记录 + 当前 meta/行覆盖值重新校验（改完信息后立即调用，不重读源文件）。"""
     config = item.config or {}
+    item.warnings = []
     if not item.headers or not item.records:
         return item
     errors: list[str] = []
@@ -341,7 +366,8 @@ def revalidate_item(item: BatchDetailItem) -> BatchDetailItem:
         + (f" 等 {len(item.missing_headers)} 处" if len(item.missing_headers) > 6 else "")
     ] or [])
     rows = effective_rows(item)
-    expected_rows = item.last_row - item.first_row + 1
+    expected_rows = item.expected_row_count if item.expected_row_count is not None else (
+        item.last_row - item.first_row + 1)
     item.rows_count = len(rows)
     if len(rows) != expected_rows:
         errors.append(f"明细行数不符：数据区第 {item.first_row}–{item.last_row} 行共 {expected_rows} 行，"
@@ -366,15 +392,28 @@ def revalidate_item(item: BatchDetailItem) -> BatchDetailItem:
                           f"“{_text(rows[first - 1].get('序号'))}”（共 {len(bad_seq)} 处）")
 
     totals = compute_totals(rows, config)
-    for field_name in ((config.get("detail") or {}).get("total_fields") or {}).values():
+    if item.filter_note:
+        item.warnings.append(item.filter_note)
+    cent = Decimal("0.01")
+    for field_name in (() if item.filter_note else ((config.get("detail") or {}).get("total_fields") or {}).values()):
         calculated = totals.get(field_name)
         source_text = item.source_total_values.get(field_name, "")
         source_value = to_decimal(source_text)
-        if calculated is None and source_value is None:
+        # 源表公式缓存常带 Excel 浮点尾差（如 96318.8999999998），按分位四舍五入后比对
+        calc_cmp = calculated.quantize(cent, rounding=ROUND_HALF_UP) if calculated is not None else None
+        src_cmp = source_value.quantize(cent, rounding=ROUND_HALF_UP) if source_value is not None else None
+        if calc_cmp is None and src_cmp is None:
             continue
-        if calculated is None or source_value is None or calculated != source_value:
-            shown = f"{calculated:,.2f}" if calculated is not None else "空"
-            errors.append(f"合计不一致：{field_name} 源表合计 {source_text or '空'}，按明细重算 {shown}")
+        if calc_cmp is None or src_cmp is None or calc_cmp != src_cmp:
+            shown = f"{calc_cmp:,.2f}" if calc_cmp is not None else "空"
+            src_shown = f"{src_cmp:,.2f}" if src_cmp is not None else "空"
+            if "月数" in field_name and not item.missing_headers and not item.filter_note:
+                # 月数列非金额：源表合计格自身写错（如明细全 1 共 129 行，合计格写 164）时
+                # 导出按明细真实重算值填合计，给出明确提示而不卡死整批。
+                item.warnings.append(
+                    f"{field_name}源表合计写为 {src_shown}，明细重算为 {shown}，导出按明细重算值填写")
+            else:
+                errors.append(f"合计不一致：{field_name} 源表合计 {src_shown}，按明细重算 {shown}")
     item.amount = f"{summary_amount(totals, config):,.2f}"
     item.pages = len(paginate_rows(rows, config)) if rows else 0
 
@@ -399,8 +438,9 @@ def revalidate_item(item: BatchDetailItem) -> BatchDetailItem:
     period_field = "费款所属期" if "费款所属期" in columns.values() else ""
     source_period_code = ""
     source_period_text = ""
-    if period_field and source_rows:
-        source_period_values = sorted({_text(row.get(period_field)) for row in source_rows
+    period_check_rows = rows if (period_field and period_field in item.row_overrides) else source_rows
+    if period_field and period_check_rows:
+        source_period_values = sorted({_text(row.get(period_field)) for row in period_check_rows
                                        if _text(row.get(period_field))})
         if len(source_period_values) == 1:
             parsed_source = _period_from_text(source_period_values[0])
@@ -448,11 +488,12 @@ def revalidate_item(item: BatchDetailItem) -> BatchDetailItem:
     # 文件名里的 6 位年月与源表原始所属期核对（不受手工改表头影响）
     check_code = source_period_code or item.period_code
     if check_code:
-        name_month = re.search(r"(20\d{2})(0[1-9]|1[0-2])", Path(item.path).stem)
+        name_month = re.search(r"(20\d{2})(?:\D{1,2})?(0[1-9]|1[0-2])(?:\D|$)", Path(item.path).stem)
         if name_month:
             token = name_month.group(1) + name_month.group(2)
             if token != check_code[:6]:
-                errors.append(f"文件名里的月份 {token} 与表内费款所属期 {check_code[:6]} 不一致")
+                errors.append(f"文件名里的月份 {token} 与表内费款所属期 {check_code[:6]} 不一致"
+                              "（若确认源表期间列笔误，可双击本行在弹窗中修改“费款所属期”）")
 
     # 元信息完备：非 alias 的 meta 字段 + 模板适用的险种类型/期间（明细行字段）
     merged_meta = _resolve_meta(meta, config)
@@ -494,7 +535,7 @@ def apply_item_overrides(item: BatchDetailItem, values: dict[str, str]) -> Batch
     meta_set = set(_meta_keys(item.config or {}))
     for key, raw in values.items():
         value = "" if raw is None else str(raw).strip()
-        if key in meta_set or is_meta_map.get(key, True):
+        if key in meta_set or (key in is_meta_map and is_meta_map[key]):
             original = _text(item.extracted_meta.get(key))
             if value != original:
                 item.meta_overrides[key] = value
@@ -510,7 +551,11 @@ def apply_item_overrides(item: BatchDetailItem, values: dict[str, str]) -> Batch
         parsed = _period_from_text(code)
         if parsed and parsed[1]:
             parts = parsed[1].split("-")
-            item.row_overrides["账目年月"] = parts[0] if len(parts) == 1 else f"{parts[0]}-{parts[1]}"
+            had_dash = any("-" in _text(r.get("账目年月")) for r in detail_rows(item.records, item.config or {}, item.meta))
+            if len(parts) == 1 and had_dash:
+                item.row_overrides["账目年月"] = f"{parts[0]}-{parts[0]}"
+            else:
+                item.row_overrides["账目年月"] = parts[0] if len(parts) == 1 else f"{parts[0]}-{parts[1]}"
     item.meta = {**item.extracted_meta, **item.meta_overrides}
     return revalidate_item(item)
 
@@ -585,41 +630,278 @@ def revalidate_batch(items: list[BatchDetailItem]) -> list[BatchDetailItem]:
     return items
 
 
+def _load_values_and_merges(path: Path, sheet_name: str | None = None):
+    """读取工作表全部缓存值与合并单元格范围（用于表头定位，兼容换公司行/列偏移）。"""
+    book = load_workbook(path, data_only=True, read_only=False)
+    try:
+        ws = book[sheet_name] if sheet_name and sheet_name in book.sheetnames else book.worksheets[0]
+        rows = [list(row) for row in ws.iter_rows(values_only=True)]
+        width = max([len(row) for row in rows] + [ws.max_column or 0, 1])
+        values = [list(row) + [None] * (width - len(row)) for row in rows]
+        merges = [mr for mr in ws.merged_cells.ranges if mr.min_row <= 60]
+        return ws.title, values, merges
+    finally:
+        book.close()
+
+
+def _span_at(merges, row_1based: int, col_0based: int) -> tuple[int, int]:
+    col_1 = col_0based + 1
+    for mr in merges:
+        if mr.min_row <= row_1based <= mr.max_row and mr.min_col <= col_1 <= mr.max_col:
+            return mr.min_col - 1, mr.max_col - 1
+    return col_0based, col_0based
+
+
+def _is_vert_merged(merges, row_1based: int, col_0based: int) -> bool:
+    lo, hi = _span_at(merges, row_1based, col_0based)
+    del lo, hi
+    col_1 = col_0based + 1
+    for mr in merges:
+        if mr.min_col <= col_1 <= mr.max_col and mr.min_row <= row_1based and mr.max_row >= row_1based + 1:
+            return True
+    return False
+
+
+def _detect_header_row(values, social: bool, fallback: int | None) -> int | None:
+    for index, row in enumerate(values[:50], 1):
+        cc = [_compact(v) for v in row]
+        if social:
+            if ("序号" in cc and ("姓名" in cc or "人员姓名" in cc)
+                    and "险种类型" in cc and any("缴费金额" in c for c in cc)):
+                return index
+        else:
+            if (("人员姓名" in cc or "姓名" in cc) and "险种类型" in cc
+                    and any("费款所属期" in c for c in cc) and any("证件" in c for c in cc)):
+                return index
+    return fallback if isinstance(fallback, int) and 1 <= fallback <= len(values) else None
+
+
+def _resolve_semantic_anchors(targets: list[str], top: list[str], sub: list[str]) -> dict[str, tuple[int, bool]]:
+    """按表头主标题与子标题（单位/个人、单位实缴金额/个人实缴金额）定位每个目标字段的锚点列。
+
+    返回 {target: (col_0based, is_sub_label)}，找不到的字段不出现在结果里（由调用方报缺列）。
+    """
+    found: dict[str, tuple[int, bool]] = {}
+
+    def put(target: str, col: int | None, is_sub: bool = False):
+        if col is not None and 0 <= col < len(top):
+            found[target] = (col, is_sub)
+
+    def first_top(pred):
+        return next((i for i, t in enumerate(top) if t and pred(t)), None)
+
+    def first_sub(pred):
+        return next((i for i, s in enumerate(sub) if s and pred(s)), None)
+
+    if "序号" in targets:
+        put("序号", first_top(lambda t: t == "序号") if "序号" in top else 0)
+    for target, pred in (
+        ("居民身份证号码", lambda t: t in ("居民身份证号码", "身份证号码", "身份证号", "证件号码") or "身份证" in t),
+        ("姓名", lambda t: t in ("姓名", "人员姓名")),
+        ("人员姓名", lambda t: t in ("人员姓名", "姓名")),
+        ("证件号码", lambda t: "证件号码" in t or "身份证" in t),
+        ("人员类型", lambda t: t == "人员类型"),
+        ("险种类型", lambda t: t == "险种类型"),
+        ("费款所属期", lambda t: "费款所属期" in t),
+        ("账目年月", lambda t: "账目年月" in t),
+        ("单位缴费基数", lambda t: "缴费基数" in t),
+        ("本期正常实缴月数", lambda t: "正常" in t and "月数" in t and "补" not in t),
+        ("本期正常缴费基数", lambda t: "正常" in t and "基数" in t and "补" not in t),
+        ("本期补缴月数", lambda t: "补缴" in t and "月数" in t),
+        ("本期补缴基数", lambda t: "补缴" in t and "基数" in t),
+        ("本期政策性月数", lambda t: "政策" in t and "月数" in t),
+        ("本期政策性基数", lambda t: "政策" in t and "基数" in t),
+        ("本期缴费月数合计", lambda t: "月数合计" in t),
+        ("本期缴费基数合计", lambda t: "基数合计" in t),
+        ("缴费总金额", lambda t: "缴费总金额" in t or t == "总金额"),
+        ("划拨金额", lambda t: "划拨金额" in t),
+    ):
+        if target in targets:
+            put(target, first_top(pred))
+
+    if "本期单位缴费金额" in targets:
+        col = first_sub(lambda s: s in ("单位", "单位缴费", "单位实缴", "单位缴费金额"))
+        put("本期单位缴费金额", col if col is not None else first_top(lambda t: "缴费金额" in t), col is not None)
+    if "本期个人缴费金额" in targets:
+        col = first_sub(lambda s: s in ("个人", "个人缴费", "个人实缴", "个人缴费金额"))
+        fallback = [i for i, t in enumerate(top) if "缴费金额" in t]
+        put("本期个人缴费金额", col if col is not None else (fallback[1] if len(fallback) > 1 else None),
+            col is not None)
+    if "单位实缴金额" in targets:
+        col = first_sub(lambda s: "单位实缴" in s)
+        fallback = first_top(lambda t: "单位实缴金额" in t or ("职工基本医疗保险缴费" in t and "总" not in t))
+        put("单位实缴金额", col if col is not None else fallback, col is not None)
+    if "个人实缴金额" in targets:
+        col = first_sub(lambda s: "个人实缴" in s)
+        unit_col = found.get("单位实缴金额", (None,))[0]
+        fallback = first_top(lambda t: "个人实缴金额" in t)
+        if fallback is None and unit_col is not None and unit_col + 1 < len(top) and top[unit_col + 1]:
+            fallback = unit_col + 1
+        put("个人实缴金额", col if col is not None else fallback, col is not None)
+    return found
+
+
+def _pick_data_column(anchor_col: int, span: tuple[int, int], next_anchor: int,
+                      values, first_row: int, last_row: int) -> int:
+    """在表头合并跨度内（无合并时允许右移最多 2 列且不越过下一个表头）找真正存放数据的列。
+
+    解决焦点生育「表头标签在 B 列、数据在 C 列」这类错位合并；无错位时自然落在原列。
+    """
+    lo, hi = span
+    width = len(values[0]) if values else 1
+    upper = min(hi, next_anchor - 1) if hi > lo else min(lo + 2, next_anchor - 1)
+    upper = min(width - 1, max(lo, upper))
+    sample_end = min(last_row, first_row + 29)
+    sample_rows = range(first_row, sample_end + 1)
+    best_col, best_key = lo, (-1, -999)
+    for col in range(lo, upper + 1):
+        count = sum(1 for r in sample_rows if 0 <= col < len(values[r - 1])
+                    and values[r - 1][col] is not None and str(values[r - 1][col]).strip() != "")
+        key = (count, -abs(col - anchor_col))
+        if key > best_key:
+            best_col, best_key = col, key
+    return best_col
+
+
+def _resolve_layout(values, merges, config: dict) -> tuple[int | None, int | None, dict[str, int], list[str]]:
+    mappings = config.get("mappings") or {}
+    targets = [t for t, s in mappings.items() if not str(s).startswith(("公共:", "固定:"))]
+    social = "居民身份证号码" in targets or "本期正常缴费基数" in targets
+    defaults = config.get("import_defaults") or {}
+    header_row = _detect_header_row(values, social, defaults.get("header_row"))
+    if header_row is None:
+        return None, None, {}, [f"未找到表头行（{'序号/姓名' if social else '人员姓名/费款所属期'}）"]
+
+    width = len(values[0]) if values else 0
+    top = [""] * width
+    sub = [""] * width
+    for c in range(1, width + 1):
+        lo, hi = _span_at(merges, header_row, c - 1)
+        del lo, hi
+        # 横向合并：同一行多个格共用一个表头文字，直接向右扩值
+        for mr in merges:
+            if mr.min_row <= header_row <= mr.max_row and mr.min_col <= c <= mr.max_col:
+                top[c - 1] = _compact(values[mr.min_row - 1][mr.min_col - 1])
+                break
+        else:
+            top[c - 1] = _compact(values[header_row - 1][c - 1])
+        if header_row < len(values) and not _is_vert_merged(merges, header_row, c - 1):
+            sub[c - 1] = _compact(values[header_row][c - 1])
+
+    has_sub = any(s in ("单位", "个人", "单位实缴金额", "个人实缴金额")
+                  or "单位实缴" in s or "个人实缴" in s for s in sub)
+    first_row = header_row + (2 if has_sub else 1)
+    anchors = _resolve_semantic_anchors(targets, top, sub)
+    ordered = sorted(anchors.items(), key=lambda kv: kv[1][0])
+    col_map: dict[str, int] = {}
+    for pos, (target, (anchor_col, is_sub)) in enumerate(ordered):
+        next_anchor = next((anchors[n][0] for n in [t for t, _ in ordered[pos + 1:]]
+                            if anchors[n][0] > anchor_col), width)
+        label_row = header_row + 1 if (is_sub and header_row < len(values)) else header_row
+        span = _span_at(merges, label_row, anchor_col)
+        col_map[target] = _pick_data_column(anchor_col, span, next_anchor, values, first_row,
+                                            max(first_row, len(values)))
+    missing = [t for t in targets if t not in col_map]
+    return header_row, first_row, col_map, missing
+
+
+def _read_mapped_records(path: Path, sheet: str, col_map: dict[str, int], first_row: int,
+                         last_row: int, width: int) -> list[Record]:
+    """按已解析的列号读取明细记录（沿用 read_excel 的公式缓存与注脚剔除规则）。"""
+    formulas = load_workbook(path, read_only=True, data_only=False)
+    cached = None
+    try:
+        cached = load_workbook(path, read_only=True, data_only=True)
+        ws, cache = formulas[sheet], cached[sheet]
+        raw_source_rows = list(zip(
+            ws.iter_rows(min_row=first_row, max_row=last_row, max_col=width),
+            cache.iter_rows(min_row=first_row, max_row=last_row, max_col=width),
+        ))
+        row_data = [(row_number, [cell.value for cell in row])
+                    for row_number, (row, _) in enumerate(raw_source_rows, first_row)]
+        trimmed = trailing_note_rows(row_data)
+        keys = {col: f"col_{col + 1}" for col in range(width)}
+        records: list[Record] = []
+        for row_number, (row, cache_row) in enumerate(raw_source_rows, first_row):
+            populated = sum(cell.value is not None and bool(str(cell.value).strip()) for cell in row)
+            if populated < 2 or row_number in trimmed:
+                continue
+            fields = {keys[index]: cell_value(cell, cache_row[index], path, sheet,
+                                              f"{get_column_letter(index + 1)}{row_number}")
+                      for index, cell in enumerate(row) if index < width}
+            records.append(Record(fields))
+        return records
+    finally:
+        formulas.close()
+        if cached is not None:
+            cached.close()
+
+
+def _filter_medical_records(item: BatchDetailItem, local_config: dict, col_map: dict[str, int],
+                            raw_total_values: dict, header_row: int, first_row: int,
+                            last_row: int, physical_span: int, records: list[Record]) -> list[Record]:
+    """医保源文件若混入生育/大额医疗行，按用户确认口径只保留职工基本医疗并重排序号。"""
+    if _row_kind_keyword(item.config or local_config) != "医疗" or "险种类型" not in col_map:
+        return records
+    kind_key = f"col_{col_map['险种类型'] + 1}"
+
+    def is_basic_medical(record: Record) -> bool:
+        kind = _text(record.text(kind_key))
+        return "医疗" in kind and "大额" not in kind and "生育" not in kind
+
+    kept = [r for r in records if is_basic_medical(r)]
+    dropped = len(records) - len(kept)
+    if dropped <= 0:
+        return kept
+    seq_key = f"col_{col_map.get('序号', 0) + 1}"
+    for index, record in enumerate(kept, 1):
+        record.edit(seq_key, str(index))
+    item.expected_row_count = len(kept)
+    raw_k_val = to_decimal(raw_total_values.get("缴费总金额", ""))
+    raw_k = f"{raw_k_val:,.2f}" if raw_k_val is not None else "空"
+    item.filter_note = (f"源表混入生育/大额行，已只保留职工基本医疗 {len(kept)} 行（剔除 {dropped} 行），"
+                        f"合计按保留行重算（原表混合合计 {raw_k}）")
+    del physical_span, header_row
+    return kept
+
+
 def scan_detail_file(path: Path, relative: str, config: dict, template_path, sheet_name: str | None = None) -> BatchDetailItem:
-    """扫描并校验单个源文件；不写任何文件，错误都收集在 item.errors 里。"""
+    """扫描并校验单个源文件；不写任何文件，错误都收集在 item.errors 里。
+
+    表头行、数据起始行和列位置均按实际文件内容自适应识别（换公司/换导出格式后行号列号变化也能读）。
+    """
     path = Path(path)
     item = BatchDetailItem(path=path, relative=relative, template_name=str(config.get("name") or ""),
                            template_path=Path(template_path) if template_path else None, config=config)
     try:
-        defaults = config.get("import_defaults") or {}
-        header_row, first_row = defaults.get("header_row"), defaults.get("first_row")
-        if not isinstance(header_row, int) or not isinstance(first_row, int):
-            item.errors.append("模板缺少 import_defaults.header_row / first_row，无法确定表头与数据起始行")
-            return item
-        sheet, values = _read_sheet_values(path, sheet_name or (config.get("batch") or {}).get("sheet"))
+        sheet, values, merges = _load_values_and_merges(
+            path, sheet_name or (config.get("batch") or {}).get("sheet"))
         item.sheet = sheet
+        # 元信息提取与表头/明细范围解耦：即使表头异常也能先看到单位名称等信息
+        item.extracted_meta = extract_source_meta(values, config)
+        item.meta = dict(item.extracted_meta)
     except Exception as exc:
         item.errors.append(f"无法读取工作簿：{exc}")
         return item
 
     try:
-        if header_row < 1 or header_row > len(values):
-            item.errors.append(f"表头行 {header_row} 超出工作表范围（共 {len(values)} 行）")
+        header_row, first_row, col_map, missing_targets = _resolve_layout(values, merges, config)
+        if header_row is None or first_row is None:
+            item.errors.append("找不到明细表头行，无法确定数据范围")
             return item
-        headers = _headers_from_row(values[header_row - 1])
-        item.headers = headers
-        item.first_row = first_row
-        mappings = config.get("mappings") or {}
-        item.missing_headers = [f"{target}←{source}" for target, source in mappings.items()
-                                if not str(source).startswith(("公共:", "固定:")) and source not in headers]
-        marker_field = total_marker_field(config)
-        marker_source = mappings.get(marker_field, marker_field)
-        if marker_source not in headers:
-            item.errors.append(f"找不到合计判定列“{marker_source}”，无法确定数据范围")
-            return item
-        marker_index = headers.index(marker_source)
+        item.first_row, item.last_row = first_row, header_row
+        item.expected_row_count = None
+        item.filter_note = ""
+        width = len(values[0]) if values else 0
+        item.headers = [f"col_{i + 1}" for i in range(width)]
+        item.missing_headers = missing_targets
+
+        seq_col = col_map.get("序号", 0)
         total_row = next((row for row in range(first_row, len(values) + 1)
-                          if _text(values[row - 1][marker_index]).startswith("合计")), None)
+                          if _compact(values[row - 1][seq_col]).startswith("合计")), None)
+        if total_row is None and seq_col != 0:
+            total_row = next((row for row in range(first_row, len(values) + 1)
+                              if _compact(values[row - 1][0]).startswith("合计")), None)
         if total_row is None:
             item.errors.append("未找到“合计”行，无法确定数据到哪一行结束")
             return item
@@ -629,16 +911,25 @@ def scan_detail_file(path: Path, relative: str, config: dict, template_path, she
             return item
         item.last_row = last_row
 
-        total_fields = (config.get("detail") or {}).get("total_fields") or {}
-        item.source_total_values = {}
-        for field_name in total_fields.values():
-            source = mappings.get(field_name, "")
-            if source in headers:
-                item.source_total_values[field_name] = _text(values[total_row - 1][headers.index(source)])
+        raw_total_values: dict[str, str] = {}
+        for field_name in ((config.get("detail") or {}).get("total_fields") or {}).values():
+            if field_name in col_map:
+                raw_total_values[field_name] = _text(values[total_row - 1][col_map[field_name]])
+        item.source_total_values = dict(raw_total_values)
 
-        item.extracted_meta = extract_source_meta(values, config)
-        item.meta = dict(item.extracted_meta)
-        item.records = read_excel(path, sheet, header_row, first_row, last_row)
+        local_config = deepcopy(config)
+        mappings = config.get("mappings") or {}
+        local_config["mappings"] = {
+            target: (f"col_{col_map[target] + 1}" if target in col_map
+                     else (source if str(source).startswith(("公共:", "固定:")) else f"__missing_{target}"))
+            for target, source in mappings.items()
+        }
+        item.config = local_config
+        records = _read_mapped_records(path, sheet, col_map, first_row, last_row, width)
+        physical_span = last_row - first_row + 1
+        records = _filter_medical_records(item, local_config, col_map, raw_total_values,
+                                          header_row, first_row, last_row, physical_span, records)
+        item.records = records
         revalidate_item(item)
     except Exception as exc:
         item.errors.append(f"校验出错：{exc}")
@@ -646,7 +937,9 @@ def scan_detail_file(path: Path, relative: str, config: dict, template_path, she
 
 
 def flag_duplicate_outputs(items: list[BatchDetailItem]):
-    """同一批里模板 + 期间相同会写同名文件：全部标错，避免互相覆盖。"""
+    """同一批里模板 + 期间相同会写同名文件：全部标错，避免互相覆盖（可重复调用，自动清理旧重名标记）。"""
+    for item in items:
+        item.errors = [err for err in item.errors if not str(err).startswith("输出文件名重复：")]
     groups: dict[str, list[BatchDetailItem]] = {}
     for item in items:
         if item.output_stem:
