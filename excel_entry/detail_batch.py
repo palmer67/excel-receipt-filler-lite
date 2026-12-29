@@ -10,7 +10,8 @@
 - 明细范围固定为「数据起始行 → 合计行前一行」，按模板 mappings 取数并重算合计；
 - 导出前逐项校验（列头、行数、序号、必填、合计与源表合计行、险种类型、费款所属期、
   文件名月份、元信息、输出重名），任何一项不通过都不进入导出；
-- 导出后写《批量导出核对表.csv》，逐文件记录人数、合计金额、页数、输出文件与结果。
+- 底层导出默认写《批量导出核对表.csv》（界面「明细批量导出」统一命名模式传 write_report=False 不写说明 CSV，
+  按「{单位简称}_{险种}_{起YYYYMM}-{止YYYYMM}_明细表」文件夹 + 「{险种简称}_{YYYYMM}」文件 + 同名 ZIP 输出）。
 """
 from __future__ import annotations
 
@@ -165,10 +166,38 @@ def match_detail_template(relative: str, templates) -> tuple[tuple[dict, Path] |
     return None, f"文件名/文件夹名同时命中多个模板（{names}），请在模板下拉里手动指定"
 
 
-def list_source_files(folder: Path, recursive: bool = True, exclude: Path | None = None) -> list[Path]:
-    """列出待处理的 xlsx / xlsm（跳过 Excel/WPS 锁文件 ~$、输出目录与隐藏文件）。"""
+def list_source_files(folder: Path, recursive: bool = True, exclude=None) -> list[Path]:
+    """列出待处理的 xlsx / xlsm（跳过 Excel/WPS 锁文件 ~$、输出目录、批次导出文件夹与隐藏文件）。
+
+    exclude 支持单个路径或路径列表；同时自动跳过名称以「_明细表」「_叠图版」结尾的批次目录，
+    避免输出目录位于源文件夹内时把已导出的成品 xlsx 再次当作源表扫描。
+    """
     folder = Path(folder)
-    excluded = Path(exclude).resolve() if exclude else None
+    if exclude is None:
+        excluded = []
+    elif isinstance(exclude, (str, Path)):
+        excluded = [Path(exclude).resolve()]
+    else:
+        excluded = [Path(item).resolve() for item in exclude if item]
+
+    def is_excluded(path: Path) -> bool:
+        resolved = path.resolve()
+        for ex in excluded:
+            try:
+                if resolved.is_relative_to(ex):
+                    return True
+            except (OSError, ValueError):
+                continue
+        try:
+            for parent_dir in path.relative_to(folder).parents:
+                # relative_to(folder).parents 从直接父目录一路到 "."，不含 folder 本身
+                if str(parent_dir) != "." and (
+                        parent_dir.name.endswith("_明细表") or parent_dir.name.endswith("_叠图版")):
+                    return True
+        except ValueError:
+            pass
+        return False
+
     iterator = folder.rglob("*") if recursive else folder.iterdir()
     files = []
     for path in iterator:
@@ -176,12 +205,8 @@ def list_source_files(folder: Path, recursive: bool = True, exclude: Path | None
             continue
         if path.name.startswith("~$") or path.name.startswith("."):
             continue
-        if excluded is not None:
-            try:
-                if path.resolve().is_relative_to(excluded):
-                    continue
-            except (OSError, ValueError):
-                pass
+        if is_excluded(path):
+            continue
         files.append(path)
 
     def sort_key(path: Path):
@@ -1073,11 +1098,12 @@ def _cancelled_result(item: BatchDetailItem) -> dict:
 
 
 def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
-                       export_format: str = "both") -> dict:
-    """按所选格式导出（both=xlsx+PDF / pdf=仅 PDF / xlsx=仅 xlsx）并写核对表。
+                       export_format: str = "both", *, file_stem_for=None,
+                       write_report: bool = True) -> dict:
+    """按所选格式导出（both=xlsx+PDF / pdf=仅 PDF / xlsx=仅 xlsx）。
 
-    要求全部通过校验且输出目录没有所选格式的同名文件；仅导出 PDF 时中间 xlsx 写入临时目录，
-    转完自动清理，不在输出目录留下 xlsx。
+    默认行为保持旧契约（写核对表 CSV、文件名用 item.output_stem）以兼容底层调用；
+    界面统一命名模式通过传入 file_stem_for 与 write_report=False 启用新文件名并关闭说明 CSV。
     """
     export_format = str(export_format or "both").strip().lower()
     if export_format not in EXPORT_FORMATS:
@@ -1095,12 +1121,16 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
         first = invalid[0]
         raise ValueError(f"有 {len(invalid)} 个文件未通过校验，本批不会导出。"
                          f"例如 {first.relative}：{first.errors[0]}")
+
+    def stem_of(item) -> str:
+        return file_stem_for(item) if file_stem_for is not None else item.output_stem
+
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     existing = []
     for item in items:
         for suffix in suffixes:
-            target = directory / f"{item.output_stem}{suffix}"
+            target = directory / f"{stem_of(item)}{suffix}"
             if target.exists():
                 existing.append(target.name)
     if existing:
@@ -1118,9 +1148,11 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
                     break
                 if progress is not None:
                     progress(f"正在导出第 {index}/{total} 份：{item.template_name} {item.period}")
-                xlsx_target = directory / f"{item.output_stem}.xlsx"
-                pdf_target = directory / f"{item.output_stem}.pdf"
+                item_stem = stem_of(item)
+                xlsx_target = directory / f"{item_stem}.xlsx"
+                pdf_target = directory / f"{item_stem}.pdf"
                 record = _base_export_record(item)
+                record["stem"] = item_stem
                 try:
                     _build_checked_xlsx(item, xlsx_target)
                     record["xlsx"] = xlsx_target.name
@@ -1137,13 +1169,14 @@ def export_batch_items(items, directory: Path, progress=None, cancel_event=None,
             # 单 WPS/Excel 实例 + 前后台流水线：后台提前生成后续 xlsx，当前线程顺序转 PDF。
             # 多开 WPS 实例并发导 PDF 实测会出现页数翻倍/串配置，因此只用一个 COM 会话。
             results = _export_pdf_pipeline(items, directory, work_dir, want_xlsx=want_xlsx,
-                                           progress=progress, cancel_event=cancel_event)
+                                           progress=progress, cancel_event=cancel_event,
+                                           file_stem_for=file_stem_for)
 
-    report = write_batch_report(directory, results)
+    report = write_batch_report(directory, results) if write_report else None
     success = sum(1 for result in results if result["status"] == "成功")
     failed = sum(1 for result in results if result["status"] in ("失败", "PDF失败"))
     cancelled = sum(1 for result in results if result["status"] == "已取消")
-    return {"results": results, "directory": str(directory), "report": str(report),
+    return {"results": results, "directory": str(directory), "report": str(report) if report else "",
             "total": total, "success": success, "failed": failed, "cancelled": cancelled}
 
 
@@ -1164,7 +1197,8 @@ def _build_checked_xlsx(item: BatchDetailItem, xlsx_target: Path):
 
 
 def _export_pdf_pipeline(items: list[BatchDetailItem], directory: Path, work_dir: Path, *,
-                         want_xlsx: bool, progress, cancel_event) -> list[dict]:
+                         want_xlsx: bool, progress, cancel_event,
+                         file_stem_for=None) -> list[dict]:
     """后台线程生产 xlsx、调用线程独占一个 COM 会话顺序导出 PDF。
 
     - 生成的中间 xlsx 一律先放系统临时目录 work_dir，需要保留 xlsx 时再复制到输出目录；
@@ -1176,7 +1210,7 @@ def _export_pdf_pipeline(items: list[BatchDetailItem], directory: Path, work_dir
     pdf_queue: queue_module.Queue = queue_module.Queue()
     producer_errors: list[Exception] = []
 
-    def cancel_pending(index: int, record: dict, work_xlsx: Path, pdf_target: Path):
+    def cancel_pending(index: int, record: dict, work_xlsx: Path, pdf_target: Path, xlsx_target: Path):
         for target in (work_xlsx, pdf_target):
             try:
                 target.unlink(missing_ok=True)
@@ -1184,10 +1218,11 @@ def _export_pdf_pipeline(items: list[BatchDetailItem], directory: Path, work_dir
                 pass
         if record.get("xlsx"):
             try:
-                (directory / f"{record['stem']}.xlsx").unlink(missing_ok=True)
+                xlsx_target.unlink(missing_ok=True)
             except OSError:
                 pass
         slots[index] = _cancelled_result(items[index])
+        slots[index]["stem"] = record.get("stem", slots[index]["stem"])
 
     def producer():
         try:
@@ -1196,10 +1231,12 @@ def _export_pdf_pipeline(items: list[BatchDetailItem], directory: Path, work_dir
                     break
                 if progress is not None:
                     progress(f"正在导出第 {index + 1}/{total} 份：{item.template_name} {item.period}")
+                item_stem = file_stem_for(item) if file_stem_for is not None else item.output_stem
                 record = _base_export_record(item)
-                work_xlsx = work_dir / f"{index}_{item.output_stem}.xlsx"
-                xlsx_target = directory / f"{item.output_stem}.xlsx"
-                pdf_target = directory / f"{item.output_stem}.pdf"
+                record["stem"] = item_stem
+                work_xlsx = work_dir / f"{index}_{item_stem}.xlsx"
+                xlsx_target = directory / f"{item_stem}.xlsx"
+                pdf_target = directory / f"{item_stem}.pdf"
                 try:
                     _build_checked_xlsx(item, work_xlsx)
                     if want_xlsx:
@@ -1214,7 +1251,7 @@ def _export_pdf_pipeline(items: list[BatchDetailItem], directory: Path, work_dir
                             pass
                     slots[index] = record
                     continue
-                pdf_queue.put((index, work_xlsx, pdf_target, record))
+                pdf_queue.put((index, work_xlsx, pdf_target, xlsx_target, record))
         finally:
             pdf_queue.put(None)
 
@@ -1234,10 +1271,10 @@ def _export_pdf_pipeline(items: list[BatchDetailItem], directory: Path, work_dir
             entry = pdf_queue.get()
             if entry is None:
                 break
-            index, work_xlsx, pdf_target, record = entry
+            index, work_xlsx, pdf_target, xlsx_target, record = entry
             item = items[index]
             if cancel_event is not None and cancel_event.is_set():
-                cancel_pending(index, record, work_xlsx, pdf_target)
+                cancel_pending(index, record, work_xlsx, pdf_target, xlsx_target)
                 continue
             # 第一步（后台已完成）→ 这里只负责 PDF：复用同一个 COM 会话，页数不对最多重转 3 次
             if converter is None and not converter_error:
@@ -1288,7 +1325,7 @@ def _export_pdf_pipeline(items: list[BatchDetailItem], directory: Path, work_dir
             if pdf_path is not None and not last_error:
                 record["pdf"], record["status"] = pdf_path.name, "成功"
             elif cancel_event is not None and cancel_event.is_set():
-                cancel_pending(index, record, work_xlsx, pdf_target)
+                cancel_pending(index, record, work_xlsx, pdf_target, xlsx_target)
                 continue
             else:
                 record["status"] = "PDF失败"

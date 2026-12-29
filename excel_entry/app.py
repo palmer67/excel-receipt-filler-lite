@@ -12,11 +12,12 @@ import shutil
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, simpledialog, ttk
 
 from openpyxl import load_workbook
 
 from . import detail_batch
+from . import export_naming
 from . import stamp_presets
 from .domain import (DEFAULT_FILENAME_PATTERN, FILENAME_FIELDS, Record, Value, build_export_name,
                      direction_and_issues, money, record_dict, record_from_dict, save_json, unique_file)
@@ -617,6 +618,12 @@ class App(tk.Tk):
         """「PDF 叠图」页签：卡片分区、坐标表格对齐、右侧实时预览卡片。"""
         self.stamp_pdf_dir = tk.StringVar(value="")
         self.stamp_output_dir = tk.StringVar(value="")
+        self.stamp_unit_short = tk.StringVar(value="")
+        self.stamp_folder_preview = tk.StringVar(value="选 PDF 后自动生成批次文件夹名，可修改单位简称")
+        self.stamp_make_zip = tk.BooleanVar(value=True)
+        self._stamp_unit_auto = True
+        self._suppress_stamp_auto = False
+        self._stamp_insights: list[dict] = []
         self.stamp_preview_page = tk.StringVar(value="1")
         self.stamp_overlays: list[dict] = []
         self.stamp_preview_label = tk.StringVar(value="")
@@ -696,11 +703,23 @@ class App(tk.Tk):
                bg=PANEL_BG, height=30, font_size=9).pack(side="left")
         Button(src_btns, text="选单个 PDF…", command=self.choose_stamp_pdf_file, kind="secondary",
                bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(6, 0))
-        tk.Label(c1, text="输出目录", **label_kw).grid(row=1, column=0, sticky="w", pady=4)
+        tk.Label(c1, text="保存位置", **label_kw).grid(row=1, column=0, sticky="w", pady=4)
         Entry(c1, textvariable=self.stamp_output_dir, width=24, bg=PANEL_BG).grid(
             row=1, column=1, sticky="ew", padx=(12, 8), pady=4)
         Button(c1, text="选目录…", command=self.choose_stamp_output_dir, kind="secondary",
                bg=PANEL_BG, height=30, font_size=9).grid(row=1, column=2, sticky="w", pady=4)
+
+        tk.Label(c1, text="单位简称", **label_kw).grid(row=2, column=0, sticky="w", pady=4)
+        stamp_unit_entry = Entry(c1, textvariable=self.stamp_unit_short, width=24, bg=PANEL_BG)
+        stamp_unit_entry.grid(row=2, column=1, sticky="ew", padx=(12, 8), pady=4)
+        ttk.Checkbutton(c1, text="同时打包同名 ZIP", variable=self.stamp_make_zip,
+                        style="Card.TCheckbutton",
+                        command=self._refresh_stamp_folder_preview).grid(row=2, column=2, sticky="w", pady=4)
+        tk.Label(c1, text="导出文件夹", **label_kw).grid(row=3, column=0, sticky="nw", pady=(2, 4))
+        tk.Label(c1, textvariable=self.stamp_folder_preview, bg=PANEL_BG, fg=ACCENT,
+                 font=(FONT_FAMILY, 9), anchor="w", justify="left", wraplength=330).grid(
+            row=3, column=1, columnspan=2, sticky="ew", padx=(12, 8), pady=(2, 4))
+        self.stamp_unit_short.trace_add("write", lambda *_: self._on_stamp_unit_var_change())
 
         # 卡片 2：险种预设与按角色换图
         _c2, c2 = self._card(left, "险种位置预设")
@@ -814,6 +833,8 @@ class App(tk.Tk):
                              "layer": "below" if row["below"].get() else "above"})
         return {"pdf_dir": self.stamp_pdf_dir.get().strip(),
                 "output_dir": self.stamp_output_dir.get().strip(),
+                "unit_short": self.stamp_unit_short.get().strip(),
+                "make_zip": bool(self.stamp_make_zip.get()),
                 "preview_page": self.stamp_preview_page.get().strip(),
                 "overlays": overlays}
 
@@ -822,6 +843,13 @@ class App(tk.Tk):
         data = data if isinstance(data, dict) else {}
         self.stamp_pdf_dir.set(str(data.get("pdf_dir") or ""))
         self.stamp_output_dir.set(str(data.get("output_dir") or ""))
+        self._suppress_stamp_auto = True
+        try:
+            self.stamp_unit_short.set(str(data.get("unit_short") or ""))
+            self.stamp_make_zip.set(bool(data.get("make_zip", True)))
+        finally:
+            self._suppress_stamp_auto = False
+        self._stamp_unit_auto = not bool(str(data.get("unit_short") or "").strip())
         self.stamp_preview_page.set(str(data.get("preview_page") or "1"))
         # 旧配置只有全局「叠图范围」：scope=single 时把旧页码迁移到各图的「仅第」上
         legacy_single = data.get("scope") == "single"
@@ -961,6 +989,7 @@ class App(tk.Tk):
         if directory:
             self.stamp_pdf_dir.set(directory)
             self.schedule_stamp_preview()
+            self._refresh_stamp_insights(reset_unit=True)
             self.save_stamp_settings()
 
     def choose_stamp_pdf_file(self):
@@ -969,13 +998,79 @@ class App(tk.Tk):
         if path:
             self.stamp_pdf_dir.set(str(Path(path).resolve()))
             self.schedule_stamp_preview()
+            self._refresh_stamp_insights(reset_unit=True)
             self.save_stamp_settings()
 
     def choose_stamp_output_dir(self):
-        directory = filedialog.askdirectory(parent=self, title="选择输出目录（不修改源 PDF）")
+        directory = filedialog.askdirectory(
+            parent=self, title="选择保存位置（自动在其下新建「…_叠图版」批次文件夹与同名 ZIP，不改动源 PDF）")
         if directory:
             self.stamp_output_dir.set(directory)
+            self._refresh_stamp_folder_preview()
             self.save_stamp_settings()
+
+    def _on_stamp_unit_var_change(self):
+        if not self._suppress_stamp_auto:
+            self._stamp_unit_auto = False
+        self._refresh_stamp_folder_preview()
+
+    def _set_stamp_unit(self, value: str, auto: bool = True):
+        self._suppress_stamp_auto = True
+        try:
+            self.stamp_unit_short.set(value)
+        finally:
+            self._suppress_stamp_auto = False
+        self._stamp_unit_auto = auto
+        self._refresh_stamp_folder_preview()
+
+    def _stamp_source_pdfs(self) -> list[Path]:
+        from .pdf_stamp import list_pdfs
+        text = self.stamp_pdf_dir.get().strip()
+        if not text:
+            return []
+        path = Path(text)
+        if path.is_file():
+            return [path.resolve()] if path.suffix.lower() == ".pdf" else []
+        if path.is_dir():
+            return list_pdfs(path)
+        return []
+
+    def _refresh_stamp_insights(self, reset_unit: bool = False):
+        pdfs = self._stamp_source_pdfs()
+        fallback_pair = export_naming.insurance_pair(self.stamp_preset_choice.get())
+        try:
+            insights = [export_naming.inspect_pdf_for_naming(p, fallback_pair) for p in pdfs]
+        except Exception:
+            logging.exception("failed to inspect stamp PDFs")
+            insights = []
+        self._stamp_insights = insights
+        if insights and (reset_unit or self._stamp_unit_auto or not self.stamp_unit_short.get().strip()):
+            auto_unit = next((item["unit_short"] for item in insights if item.get("unit_short")), "")
+            if auto_unit:
+                self._set_stamp_unit(auto_unit, auto=True)
+            elif not self.stamp_unit_short.get().strip():
+                self._set_stamp_unit("", auto=True)
+        self._refresh_stamp_folder_preview()
+
+    def _refresh_stamp_folder_preview(self):
+        if not hasattr(self, "stamp_folder_preview"):
+            return
+        groups = export_naming.group_insights_by_insurance(getattr(self, "_stamp_insights", []))
+        unit = export_naming.sanitize_component(self.stamp_unit_short.get().strip(), "单位简称")
+        if not groups:
+            self.stamp_folder_preview.set("选 PDF 后自动生成「单位_险种_起止月份_叠图版」文件夹")
+            return
+        names = []
+        for group in groups:
+            start = group["start"] or "YYYYMM"
+            end = group["end"] or "YYYYMM"
+            names.append(export_naming.batch_folder_name(unit, group["full"] or group["short"],
+                                                         start, end, "叠图版"))
+        suffix = "（附同名 ZIP）" if self.stamp_make_zip.get() else ""
+        if len(names) == 1:
+            self.stamp_folder_preview.set(names[0] + suffix)
+        else:
+            self.stamp_folder_preview.set(f"按险种分别创建 {len(names)} 个文件夹，例如：{names[0]}{suffix}")
 
     def choose_stamp_image(self, row):
         path = filedialog.askopenfilename(
@@ -1285,7 +1380,7 @@ class App(tk.Tk):
             return
         config = self.stamp_config()
         if not config["pdf_dir"] or not config["output_dir"]:
-            show_warning("请选择来源与输出", "请先选择 PDF 来源（文件夹或单个 PDF）和输出目录。", parent=self)
+            show_warning("请选择来源与保存位置", "请先选择 PDF 来源（文件夹或单个 PDF）和保存位置。", parent=self)
             return
         if not config["overlays"]:
             show_warning("请添加图片", "请至少添加一张要叠加的图片。", parent=self)
@@ -1296,34 +1391,115 @@ class App(tk.Tk):
         except ValueError as exc:
             show_warning("盖章加图参数有误", str(exc), parent=self)
             return
-        source, output = Path(config["pdf_dir"]).resolve(), Path(config["output_dir"]).resolve()
+        source, output_root = Path(config["pdf_dir"]).resolve(), Path(config["output_dir"]).resolve()
         if not source.exists():
             show_warning("来源无效", f"PDF 文件或文件夹不存在：{source}", parent=self)
             return
-        source_dir = source.parent if source.is_file() else source
-        if output == source_dir:
-            show_warning("输出目录无效", "输出目录不能与 PDF 所在目录相同，请选择新目录。", parent=self)
-            return
-        if not list_pdfs(source):
+        pdfs = [source] if source.is_file() else (list_pdfs(source) if source.is_dir() else [])
+        if not pdfs:
             show_warning("没有 PDF", "所选路径里没有 PDF 文件。", parent=self)
             return
+
+        # 解析命名要素（险种 / 月份 / 单位简称），并允许在导出前修改单位简称
+        fallback_pair = export_naming.insurance_pair(self.stamp_preset_choice.get())
+        cached = {str(item["path"]): item for item in getattr(self, "_stamp_insights", [])}
+        insights = [cached.get(str(p.resolve())) or export_naming.inspect_pdf_for_naming(p, fallback_pair)
+                    for p in pdfs]
+        auto_unit = next((item["unit_short"] for item in insights if item.get("unit_short")), "")
+        unit_text = self.stamp_unit_short.get().strip()
+        if self._stamp_unit_auto and auto_unit and not unit_text:
+            unit_text = auto_unit
+            self._set_stamp_unit(unit_text, auto=True)
+        unit_short = export_naming.sanitize_component(unit_text)
+        if not unit_short:
+            typed = simpledialog.askstring(
+                "填写单位简称", "未能从 PDF 自动识别出单位简称。\n请输入单位简称（用于批次文件夹与 ZIP 命名）：",
+                parent=self)
+            unit_short = export_naming.sanitize_component(typed or "")
+            if not unit_short:
+                self.status.set("已取消导出：未填写单位简称。")
+                return
+            self._set_stamp_unit(unit_short, auto=False)
+
+        groups = export_naming.group_insights_by_insurance(insights)
+        # 若某组完全没识别出月份，在主线程请用户补一次月份，保证文件夹与文件名都是 YYYYMM 格式
+        for group in groups:
+            if not group["months"]:
+                typed_month = simpledialog.askstring(
+                    "确认月份",
+                    f"「{group['full'] or group['short']}」的文件名和首页未能识别费款月份。\n请输入该批月份（YYYYMM，如 202605）：",
+                    parent=self)
+                month_code = export_naming.normalize_yyyymm(typed_month or "") or export_naming.extract_month(typed_month or "")
+                if len(month_code) != 6:
+                    show_warning("月份无效", "月份需为 6 位数字（YYYYMM，如 202605），本次导出已取消。", parent=self)
+                    return
+                for item in group["items"]:
+                    item["month"] = month_code
+                group["months"] = [month_code]
+                group["start"] = group["end"] = month_code
+        self._stamp_insights = insights
         self.save_stamp_settings()
         overlays = config["overlays"]
+        make_zip = bool(config.get("make_zip", True))
 
         def work(progress):
-            return stamp_directory(source, output, overlays, progress=progress,
-                                   cancel_event=self.cancel_event)
+            all_results = []
+            directories = []
+            zips = []
+            totals = {"total": 0, "success": 0, "failed": 0, "cancelled": 0, "pages": 0, "stamped_pages": 0}
+            total_groups = len(groups)
+            for g_index, group in enumerate(groups, 1):
+                if self.cancel_event.is_set():
+                    break
+                group_items = group["items"]
+                short_ins = group["short"] if group["short"] in export_naming.INSURANCE_ORDER else group["short"]
+                raw_stems = [
+                    (export_naming.monthly_file_stem(short_ins, item["month"]) if item.get("month")
+                     else export_naming.sanitize_component(item["path"].stem, "PDF"))
+                    for item in group_items
+                ]
+                stems = export_naming.unique_stems(raw_stems)
+                stem_map = {str(item["path"]): stem for item, stem in zip(group_items, stems)}
+                base_name = export_naming.batch_folder_name(
+                    unit_short, group["full"] or short_ins, group["start"], group["end"], "叠图版")
+                batch_dir = export_naming.allocate_batch_dir(output_root, base_name, with_zip=make_zip)
+                batch_dir.mkdir(parents=True, exist_ok=True)
+                group_pdfs = [item["path"] for item in group_items]
+                label = f"（{g_index}/{total_groups} 组：{base_name}）" if total_groups > 1 else ""
+
+                def group_progress(text, _prefix=label):
+                    if progress is not None:
+                        progress((_prefix + " " if _prefix else "") + text)
+
+                res = stamp_directory(
+                    source, batch_dir, overlays, progress=group_progress,
+                    cancel_event=self.cancel_event,
+                    target_stem_for=lambda p, m=stem_map: m[str(Path(p))],
+                    only_pdfs=group_pdfs)
+                for key in totals:
+                    totals[key] += int(res.get(key, 0))
+                all_results.extend(res["results"])
+                if res["success"] == 0 and not any(batch_dir.iterdir()):
+                    batch_dir.rmdir()
+                    continue
+                directories.append(str(batch_dir))
+                if make_zip and res["success"] > 0:
+                    zip_path = export_naming.create_zip_archive(batch_dir)
+                    zips.append(str(zip_path))
+            return {**totals, "results": all_results, "directories": directories,
+                    "zips": zips, "output_dir": directories[0] if directories else str(output_root)}
 
         def complete(result):
             pages = f"共叠加 {result['stamped_pages']} 页"
-            if result["page_mode"] == "single":
-                pages = f"只叠加第 {result['page_number']} 页，共叠加 {result['stamped_pages']} 页"
-            elif result["page_mode"] == "mixed":
-                pages = f"共叠加 {result['stamped_pages']} 页（每张图按各自设置的页数）"
             self.status.set(f"处理成功 {result['success']} 份；失败 {result['failed']} 份；"
-                            f"叠加 {result['stamped_pages']} 页。输出：{result['output_dir']}")
+                            f"叠加 {result['stamped_pages']} 页。")
+            dir_lines = "\n".join(f"· {folder}" for folder in result["directories"][:10]) or "（无输出）"
+            if len(result["directories"]) > 10:
+                dir_lines += f"\n… 另有 {len(result['directories']) - 10} 个文件夹"
             message = (f"处理成功 {result['success']} 份，失败 {result['failed']} 份；{pages}。\n"
-                       f"输出目录：{result['output_dir']}")
+                       f"导出文件夹：\n{dir_lines}")
+            if result["zips"]:
+                message += f"\n同名 ZIP 已生成在文件夹同级（共 {len(result['zips'])} 个）。"
             if result["cancelled"]:
                 message += f"\n已取消，剩余 {result['cancelled']} 份未处理。"
             failures = [item for item in result["results"] if item["status"] != "成功"]
@@ -1349,6 +1525,11 @@ class App(tk.Tk):
         self.batch_detail_summary = tk.StringVar(value="选择源文件夹后自动扫描校验；全部通过才会导出")
         self.batch_items: list = []
         self._batch_output_auto = True
+        self.batch_unit_short = tk.StringVar(value="")
+        self.batch_folder_preview = tk.StringVar(value="选择源文件夹后自动生成「单位_险种_起止月份_明细表」文件夹")
+        self.batch_make_zip = tk.BooleanVar(value=True)
+        self._batch_unit_auto = True
+        self._suppress_batch_unit = False
 
         self._page_header(
             self.batch_detail_tab,
@@ -1357,7 +1538,8 @@ class App(tk.Tk):
             "功能说明：按文件名 / 文件夹名自动识别养老、工伤、医保、生育模板，自动从源表表头提取单位名称、社保编码/单位编号、"
             "经办/打印日期、险种类型、缴费期间等。双击任意行（或选中后点右侧「查看 / 编辑单位信息」）可查看提取值并修改，"
             "空字段标红；支持「应用到全部文件（同单位）」一键同步。医保文件若混入生育/大额行，默认只保留职工基本医疗行。"
-            "全部文件通过校验后才会导出；若有缺信息会在导出前汇总提醒并拦截。")
+            "全部文件通过校验后才会导出。导出时在「保存位置」下按险种分别新建「单位简称_险种_起止月份_明细表」文件夹"
+            "（内文件名为「险种简称_YYYYMM」，不生成核对表 CSV，同名冲突自动加时间避免覆盖），可勾选同时生成同名 ZIP。")
 
         _card1, dirs = self._card(self.batch_detail_tab, "来源与输出")
         dirs.columnconfigure(1, weight=1)
@@ -1373,7 +1555,7 @@ class App(tk.Tk):
                         style="Card.TCheckbutton",
                         command=self.on_batch_scan_option_change).pack(side="left", padx=(10, 0))
 
-        tk.Label(dirs, text="输出目录", **label_kw).grid(row=1, column=0, sticky="w", pady=5)
+        tk.Label(dirs, text="保存位置", **label_kw).grid(row=1, column=0, sticky="w", pady=5)
         Entry(dirs, textvariable=self.batch_output_dir, width=30, bg=PANEL_BG).grid(
             row=1, column=1, sticky="ew", padx=(12, 8), pady=5)
         Button(dirs, text="选目录…", command=self.choose_batch_output_dir, kind="secondary",
@@ -1390,6 +1572,19 @@ class App(tk.Tk):
                bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(8, 8))
         tk.Label(tpl_row, text="一般保持「按文件名自动识别」即可", bg=PANEL_BG, fg=MUTED,
                  font=(FONT_FAMILY, 9)).pack(side="left")
+
+        tk.Label(dirs, text="单位简称", **label_kw).grid(row=3, column=0, sticky="w", pady=5)
+        Entry(dirs, textvariable=self.batch_unit_short, width=30, bg=PANEL_BG).grid(
+            row=3, column=1, sticky="ew", padx=(12, 8), pady=5)
+        ttk.Checkbutton(dirs, text="同时打包同名 ZIP", variable=self.batch_make_zip,
+                        style="Card.TCheckbutton",
+                        command=self._refresh_batch_folder_preview).grid(row=3, column=2, sticky="w", pady=5)
+        self.batch_unit_short.trace_add("write", lambda *_: self._on_batch_unit_var_change())
+
+        tk.Label(dirs, text="导出文件夹", **label_kw).grid(row=4, column=0, sticky="nw", pady=(2, 5))
+        tk.Label(dirs, textvariable=self.batch_folder_preview, bg=PANEL_BG, fg=ACCENT,
+                 font=(FONT_FAMILY, 9), anchor="w", justify="left", wraplength=820).grid(
+            row=4, column=1, columnspan=2, sticky="ew", padx=(12, 8), pady=(2, 5))
         self.refresh_batch_template_choices()
 
         # 文件列表卡片：占满剩余高度，底部固定操作栏
@@ -1466,18 +1661,94 @@ class App(tk.Tk):
         folder = Path(directory).resolve()
         self.batch_input_dir.set(str(folder))
         if self._batch_output_auto or not self.batch_output_dir.get().strip():
-            default = folder.parent / f"明细表导出_{folder.name}"
-            if default.exists():
-                default = folder.parent / f"明细表导出_{folder.name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            self.batch_output_dir.set(str(default))
+            # 「保存位置」是父目录：默认放在源文件夹同级目录下，自动在其下创建规范命名的批次文件夹
+            self.batch_output_dir.set(str(folder.parent))
             self._batch_output_auto = True
+        self._batch_unit_auto = True
         self.scan_batch_detail()
 
     def choose_batch_output_dir(self):
-        directory = filedialog.askdirectory(parent=self, title="选择明细表输出目录")
+        directory = filedialog.askdirectory(
+            parent=self, title="选择批次文件夹与 ZIP 的保存位置（自动在其下新建规范命名的子文件夹）")
         if directory:
             self.batch_output_dir.set(str(Path(directory).resolve()))
             self._batch_output_auto = False
+            self._refresh_batch_folder_preview()
+
+    def _on_batch_unit_var_change(self):
+        if not self._suppress_batch_unit:
+            self._batch_unit_auto = False
+        self._refresh_batch_folder_preview()
+
+    def _set_batch_unit(self, value: str, auto: bool = True):
+        self._suppress_batch_unit = True
+        try:
+            self.batch_unit_short.set(value)
+        finally:
+            self._suppress_batch_unit = False
+        self._batch_unit_auto = auto
+        self._refresh_batch_folder_preview()
+
+    @staticmethod
+    def _item_month_code(item) -> str:
+        code = str(getattr(item, "period_code", "") or "").strip()
+        if len(code) == 6 and code.isdigit():
+            return code
+        return export_naming.extract_month(getattr(item, "period", ""))
+
+    def _batch_export_groups(self, items=None) -> list[dict]:
+        """按险种分组（养老/工伤/医保/生育优先），组内按费款所属月份 YYYYMM 升序排列。"""
+        items = list(self.batch_items if items is None else items)
+        groups: dict[tuple[str, str], list] = {}
+        labels: dict[tuple[str, str], tuple[str, str]] = {}
+        for item in items:
+            pair = export_naming.insurance_pair(item.template_name or (item.config or {}).get("name"))
+            if pair:
+                key = (pair[1], pair[0])
+                # labels 统一存 (险种简称, 险种全称)
+                labels[key] = (pair[1], pair[0])
+            else:
+                label = export_naming.sanitize_component(item.template_name, "明细")
+                key = (label, label)
+                labels[key] = (label, label)
+            groups.setdefault(key, []).append(item)
+        order_index = {short: idx for idx, short in enumerate(export_naming.INSURANCE_ORDER)}
+
+        def group_sort(pair):
+            short, _full = pair
+            return (order_index.get(short, len(order_index)), short)
+
+        result = []
+        for key in sorted(groups.keys(), key=group_sort):
+            group_items = sorted(groups[key], key=lambda it: (self._item_month_code(it) or "999999", it.relative))
+            months = sorted({code for code in (self._item_month_code(it) for it in group_items) if code})
+            short_ins, full_ins = labels[key]
+            result.append({
+                "short": short_ins, "full": full_ins, "items": group_items,
+                "start": months[0] if months else "", "end": months[-1] if months else "",
+            })
+        return result
+
+    def _refresh_batch_folder_preview(self):
+        if not hasattr(self, "batch_folder_preview"):
+            return
+        groups = self._batch_export_groups()
+        unit = export_naming.sanitize_component(self.batch_unit_short.get().strip(), "单位简称")
+        if not groups:
+            self.batch_folder_preview.set("选择源文件夹后自动生成「单位_险种_起止月份_明细表」文件夹")
+            return
+        names = []
+        for group in groups:
+            start = group["start"] or "YYYYMM"
+            end = group["end"] or "YYYYMM"
+            names.append(export_naming.batch_folder_name(unit, group["full"], start, end, "明细表"))
+        suffix = "（附同名 ZIP）" if self.batch_make_zip.get() else ""
+        if len(names) == 1:
+            self.batch_folder_preview.set(names[0] + suffix)
+        else:
+            shown = "、".join(names[:3])
+            more = f" 等 {len(names)} 个文件夹" if len(names) > 3 else f"（共 {len(names)} 个文件夹）"
+            self.batch_folder_preview.set(shown + more + suffix)
 
     def on_batch_scan_option_change(self):
         if self.batch_input_dir.get().strip():
@@ -1520,6 +1791,14 @@ class App(tk.Tk):
         def complete(items):
             self.batch_items = items
             self.populate_batch_tree()
+            if self._batch_unit_auto or not self.batch_unit_short.get().strip():
+                auto_unit = next(
+                    (export_naming.short_unit_name(it.meta.get("单位名称", ""), Path(it.relative).name)
+                     for it in items
+                     if export_naming.short_unit_name(it.meta.get("单位名称", ""), Path(it.relative).name)),
+                    "")
+                self._set_batch_unit(auto_unit, auto=True)
+            self._refresh_batch_folder_preview()
             text = self._batch_summary_text()
             self.batch_detail_summary.set(text)
             self.status.set(f"批量明细扫描完成：{text}")
@@ -1801,25 +2080,88 @@ class App(tk.Tk):
             return
         output_text = self.batch_output_dir.get().strip()
         if not output_text:
-            show_warning("请选择输出目录", "请先选择明细表的输出目录。", parent=self)
+            show_warning("请选择保存位置", "请先选择批次文件夹与 ZIP 的保存位置（父目录）。", parent=self)
             return
-        output = Path(output_text)
-        source = Path(self.batch_input_dir.get().strip() or ".")
         try:
-            output = output.resolve()
-            if output == source.resolve():
-                show_warning("输出目录无效", "输出目录不能与源文件夹相同，请另选一个目录。", parent=self)
+            output_root = Path(output_text).resolve()
+        except OSError as exc:
+            show_warning("保存位置无效", str(exc), parent=self)
+            return
+
+        unit_short = export_naming.sanitize_component(self.batch_unit_short.get().strip())
+        if not unit_short:
+            typed = simpledialog.askstring(
+                "填写单位简称", "未能从源 Excel 自动识别出单位简称。\n请输入单位简称（用于批次文件夹与 ZIP 命名）：",
+                parent=self)
+            unit_short = export_naming.sanitize_component(typed or "")
+            if not unit_short:
+                self.status.set("已取消导出：未填写单位简称。")
                 return
-        except OSError:
-            pass
+            self._set_batch_unit(unit_short, auto=False)
+        else:
+            self._set_batch_unit(unit_short, auto=self._batch_unit_auto)
+
+        groups = self._batch_export_groups(items)
+        # 月份范围兜底（个别文件缺 period_code 时补一次提示）
+        for group in groups:
+            if not group["start"]:
+                typed_month = simpledialog.askstring(
+                    "确认月份", f"「{group['full']}」未能识别费款月份，请输入月份（YYYYMM）：", parent=self)
+                month_code = export_naming.extract_month(typed_month or "")
+                if not month_code:
+                    show_warning("月份无效", "月份需为 YYYYMM（如 202605），本次导出已取消。", parent=self)
+                    return
+                group["start"] = group["end"] = month_code
 
         export_format = self.batch_export_format.get()
         format_label = detail_batch.EXPORT_FORMAT_LABELS.get(export_format, export_format)
+        make_zip = bool(self.batch_make_zip.get())
 
         def work(progress):
-            return detail_batch.export_batch_items(items, output, progress=progress,
-                                                    cancel_event=self.cancel_event,
-                                                    export_format=export_format)
+            all_results = []
+            directories = []
+            zips = []
+            totals = {"total": 0, "success": 0, "failed": 0, "cancelled": 0}
+            total_groups = len(groups)
+            for g_index, group in enumerate(groups, 1):
+                if self.cancel_event.is_set():
+                    break
+                group_items = group["items"]
+                # 组内已按月份升序；同月重复文件追加 _2 兜底防止互相覆盖
+                raw_stems = []
+                for it in group_items:
+                    code = self._item_month_code(it)
+                    raw_stems.append(export_naming.monthly_file_stem(group["short"], code)
+                                     if code else export_naming.sanitize_component(Path(it.relative).stem))
+                stems = export_naming.unique_stems(raw_stems)
+                stems_by_id = {id(it): stem for it, stem in zip(group_items, stems)}
+                base_name = export_naming.batch_folder_name(
+                    unit_short, group["full"], group["start"], group["end"], "明细表")
+                batch_dir = export_naming.allocate_batch_dir(output_root, base_name, with_zip=make_zip)
+                batch_dir.mkdir(parents=True, exist_ok=True)
+                prefix = f"[{g_index}/{total_groups} {group['full']}] " if total_groups > 1 else ""
+
+                def group_progress(text, _p=prefix):
+                    if progress is not None:
+                        progress(_p + text)
+
+                res = detail_batch.export_batch_items(
+                    group_items, batch_dir, progress=group_progress,
+                    cancel_event=self.cancel_event, export_format=export_format,
+                    file_stem_for=lambda it, m=stems_by_id: m[id(it)],
+                    write_report=False)
+                for key in totals:
+                    totals[key] += int(res.get(key, 0))
+                all_results.extend(res["results"])
+                if res["success"] == 0 and not any(batch_dir.iterdir()):
+                    batch_dir.rmdir()
+                    continue
+                directories.append(str(batch_dir))
+                if make_zip and res["success"] > 0:
+                    zips.append(str(export_naming.create_zip_archive(batch_dir)))
+            return {**totals, "results": all_results, "directories": directories,
+                    "zips": zips, "directory": directories[0] if directories else str(output_root),
+                    "report": ""}
 
         def complete(result):
             by_source = {entry["relative"]: entry for entry in result["results"]}
@@ -1840,10 +2182,15 @@ class App(tk.Tk):
             self.batch_detail_summary.set(f"导出完成：成功 {result['success']}，失败 {result['failed']}，"
                                    f"已取消 {result['cancelled']}（共 {result['total']} 份）")
             self.status.set(f"批量明细导出：成功 {result['success']}；失败 {result['failed']}；"
-                            f"已取消 {result['cancelled']}。输出：{result['directory']}")
+                            f"已取消 {result['cancelled']}。")
+            dir_lines = "\n".join(f"· {folder}" for folder in result["directories"][:10]) or "（无输出）"
+            if len(result["directories"]) > 10:
+                dir_lines += f"\n… 另有 {len(result['directories']) - 10} 个文件夹"
             message = (f"{format_label}：成功 {result['success']} 份，失败 {result['failed']} 份"
                        + (f"，已取消 {result['cancelled']} 份" if result["cancelled"] else "")
-                       + f"。\n输出目录：{result['directory']}\n核对表：{Path(result['report']).name}")
+                       + f"。\n导出文件夹：\n{dir_lines}")
+            if result["zips"]:
+                message += f"\n同名 ZIP 已生成在文件夹同级（共 {len(result['zips'])} 个）。"
             failures = [entry for entry in result["results"] if entry["status"] != "成功"]
             if failures:
                 message += "\n\n未成功项：\n" + "\n".join(
@@ -3420,6 +3767,97 @@ class App(tk.Tk):
     def export_pdf_batch(self, retry=False):
         self._export_pdfs(None, retry)
 
+    def _ask_receipt_batch_folder(self, parent_dir, jobs, common, kind_label: str) -> Path | None:
+        """回单导出前：自动推导单位简称/险种/月份范围，显示最终文件夹名并允许修改；确认后分配新目录。
+
+        只创建新的批次文件夹（重名自动追加时间），不移动、不重命名任何已有历史文件。
+        """
+        unit_full = str(common.get("单位名称") or common.get("本方户名") or "").strip()
+        unit_short = export_naming.short_unit_name(unit_full, "")
+        ins_candidates = []
+        months = []
+        for _index, record, template in jobs:
+            tpl_name = (template[0].get("name") or "") if template and template[0] else ""
+            pair = export_naming.insurance_pair(tpl_name)
+            if pair is None and hasattr(record, "text"):
+                pair = export_naming.insurance_pair(record.text("摘要"))
+            if pair:
+                ins_candidates.append(pair)
+            if hasattr(record, "fields"):
+                for field_key, field_val in record.fields.items():
+                    if any(word in field_key for word in ("所属期", "期间", "日期", "时间")):
+                        raw = getattr(field_val, "text", None) or str(field_val or "")
+                        month = export_naming.extract_month(raw) or export_naming.normalize_yyyymm(raw)
+                        if month and len(month) == 6:
+                            months.append(month)
+        if common.get("缴费期间"):
+            month = export_naming.extract_month(common["缴费期间"])
+            if month:
+                months.append(month)
+        ins_full = ins_candidates[0][0] if ins_candidates else "社保回单"
+        months.sort()
+        span_default = f"{months[0]}-{months[-1]}" if months else ""
+
+        dialog = tk.Toplevel(self)
+        dialog.title("导出前确认批次文件夹与 ZIP 名称")
+        dialog.configure(bg=DIALOG_BG)
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        tk.Label(dialog, text="导出将自动新建以下批次文件夹，并在其同级生成同名 ZIP；单位简称等可直接修改。",
+                 bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 9), wraplength=560, justify="left").grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 8))
+
+        unit_var = tk.StringVar(value=unit_short)
+        ins_var = tk.StringVar(value=ins_full)
+        span_var = tk.StringVar(value=span_default)
+        preview_var = tk.StringVar(value="")
+
+        def computed_folder_name() -> str:
+            span_text = span_var.get().strip()
+            parts = span_text.split("-", 1)
+            start = export_naming.extract_month(parts[0]) or (parts[0].strip() if parts[0].strip() else "YYYYMM")
+            end = (export_naming.extract_month(parts[1]) if len(parts) > 1 else "") or start
+            return export_naming.batch_folder_name(unit_var.get().strip() or "单位",
+                                                   ins_var.get().strip() or "险种", start, end, kind_label)
+
+        def refresh_preview(*_args):
+            preview_var.set(computed_folder_name())
+
+        for offset, (label, var) in enumerate((("单位简称", unit_var), ("险种", ins_var),
+                                               ("月份范围", span_var)), start=1):
+            tk.Label(dialog, text=label, bg=DIALOG_BG, fg=TEXT, font=(FONT_FAMILY, 10)).grid(
+                row=offset, column=0, sticky="w", padx=(18, 10), pady=5)
+            entry = Entry(dialog, textvariable=var, width=38, bg=DIALOG_BG)
+            entry.grid(row=offset, column=1, sticky="ew", padx=(0, 18), pady=5)
+            var.trace_add("write", refresh_preview)
+        tk.Label(dialog, text="最终文件夹 / ZIP 名", bg=DIALOG_BG, fg=TEXT, font=(FONT_FAMILY, 10)).grid(
+            row=4, column=0, sticky="nw", padx=(18, 10), pady=(8, 4))
+        tk.Label(dialog, textvariable=preview_var, bg=DIALOG_BG, fg=ACCENT, font=(FONT_FAMILY, 10, "bold"),
+                 wraplength=430, justify="left", anchor="w").grid(row=4, column=1, sticky="ew", padx=(0, 18), pady=(8, 4))
+        refresh_preview()
+
+        chosen: list[str] = []
+
+        def confirm():
+            folder_name = computed_folder_name()
+            if not unit_var.get().strip():
+                show_warning("请填写单位简称", "单位简称不能为空。", parent=dialog)
+                return
+            chosen.append(folder_name)
+            dialog.destroy()
+
+        bar = tk.Frame(dialog, bg=DIALOG_BG)
+        bar.grid(row=5, column=0, columnspan=2, sticky="e", padx=18, pady=(10, 14))
+        Button(bar, text="确定导出", command=confirm, kind="primary", bg=DIALOG_BG, height=30).pack(side="left", padx=(0, 8))
+        Button(bar, text="取消", command=dialog.destroy, kind="quiet", bg=DIALOG_BG, height=30).pack(side="left")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        self.wait_window(dialog)
+        if not chosen:
+            return None
+        return export_naming.allocate_batch_dir(Path(parent_dir), chosen[0], with_zip=True)
+
     def _export_pdfs(self, selected=None, retry=False):
         if not self.editable() or not self.records:
             return
@@ -3442,9 +3880,14 @@ class App(tk.Tk):
         if not jobs:
             show_warning("暂不能导出 PDF", "\n".join(dict.fromkeys(blocked.values())) or "没有待导出的记录。", parent=self)
             return
-        directory = filedialog.askdirectory(parent=self, title="PDF 输出目录")
+        directory = filedialog.askdirectory(parent=self, title="选择回单 PDF 保存位置（自动新建批次文件夹与同名 ZIP）")
         if not directory:
             return
+        batch_dir = self._ask_receipt_batch_folder(directory, jobs, common, "回单PDF")
+        if batch_dir is None:
+            self.status.set("已取消导出（未确认文件夹命名）。")
+            return
+        batch_dir.mkdir(parents=True, exist_ok=True)
         from .pdf_export import convert_excel_to_pdf
         def work(progress):
             results = []
@@ -3454,7 +3897,7 @@ class App(tk.Tk):
                     cancelled = len(jobs) - len(results)
                     break
                 progress(f"转换第 {index} 条 PDF")
-                destination = Path(directory) / f"{index:03d}_{record.id[:8]}.pdf"
+                destination = batch_dir / f"{index:03d}_{record.id[:8]}.pdf"
                 try:
                     output = convert_excel_to_pdf(record.output, destination)
                     results.append((record.id, str(output), ""))
@@ -3470,19 +3913,21 @@ class App(tk.Tk):
                                        "reason": error or blocked.get(record.id, ""),
                                        "pdf_output": output, "pdf_status": status})
             try:
-                manifest = str(build_batch_manifest(manifest_items, Path(directory)))
+                manifest = str(build_batch_manifest(manifest_items, batch_dir))
             except Exception as exc:
                 manifest = f"清单生成失败：{exc}"
-            return results, manifest, cancelled
+            zip_path = str(export_naming.create_zip_archive(batch_dir))
+            return results, manifest, cancelled, zip_path
         def complete(result):
-            results, manifest, cancelled = result
+            results, manifest, cancelled, zip_path = result
             by_id = {record.id: record for record in self.records}
             for record_id, output, error in results:
                 by_id[record_id].pdf_output, by_id[record_id].pdf_error = output, error
             successful = sum(bool(output) for _, output, _ in results)
             failed = len(results) - successful
             tail = f"；已取消 {cancelled} 条未处理" if cancelled else ""
-            self.status.set(f"PDF 成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}。清单：{manifest}")
+            self.status.set(f"PDF 成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}。"
+                            f"\n输出文件夹：{batch_dir}\n同名 ZIP：{Path(zip_path).name}")
             show_info("PDF 转换结果", self.status.get(), parent=self)
         self.run_job(work, complete)
 
@@ -3528,9 +3973,15 @@ class App(tk.Tk):
                          "\n\n点击“本方信息”补齐后再导出。", parent=self)
             self.status.set("导出已停止：本方公共信息不完整，未生成失败文件。")
             return
-        directory = filedialog.askdirectory(parent=self, title="逐条 Excel 输出目录")
+        directory = filedialog.askdirectory(
+            parent=self, title="选择回单保存位置（自动在其下新建规范命名的批次文件夹与同名 ZIP）")
         if not directory:
             return
+        batch_dir = self._ask_receipt_batch_folder(directory, jobs, common, "回单")
+        if batch_dir is None:
+            self.status.set("已取消导出（未确认文件夹命名）。")
+            return
+        batch_dir.mkdir(parents=True, exist_ok=True)
         def work(progress):
             results = []
             result_by_id = {}
@@ -3544,8 +3995,22 @@ class App(tk.Tk):
                 for detail_template, detail_records in group_detail_jobs(detail_jobs):
                     detail_config, detail_template_path = detail_template[0], detail_template[1]
                     try:
+                        pair = export_naming.insurance_pair(detail_config.get("name", ""))
+                        month = ""
+                        for r in detail_records:
+                            if not hasattr(r, "fields"):
+                                continue
+                            for k, f in r.fields.items():
+                                if any(w in k for w in ("所属期", "期间", "日期", "时间")):
+                                    raw_val = str(getattr(f, "text", "") or "")
+                                    month = export_naming.extract_month(raw_val)
+                                    if month:
+                                        break
+                            if month:
+                                break
+                        stem = export_naming.monthly_file_stem(pair[1], month) if (pair and month) else None
                         xlsx_path, pdf_path, summary = export_detail_workbook(
-                            detail_records, detail_config, detail_template_path, Path(directory), common)
+                            detail_records, detail_config, detail_template_path, batch_dir, common, stem=stem)
                         pdf_error = str(summary.get("pdf_error", ""))
                         detail_exports.append({
                             "template": detail_config.get("name", ""),
@@ -3582,9 +4047,9 @@ class App(tk.Tk):
                 progress(f"导出第 {index} 条")
                 try:
                     if not template:
-                        path = export_extracted(record, Path(directory), index)
+                        path = export_extracted(record, batch_dir, index)
                     else:
-                        path = export_record(record, template[0], template[1], Path(directory), common, index,
+                        path = export_record(record, template[0], template[1], batch_dir, common, index,
                                              pattern=self.filename_pattern)
                     result = (record.id, str(path), "", "")
                 except Exception as exc:
@@ -3614,13 +4079,14 @@ class App(tk.Tk):
                                        "pdf_status": "成功" if (result_by_id.get(record.id, ("", "", "", ""))[3] or record.pdf_output) else "失败" if record.pdf_error else "未导出",
                                        "pdf_output": result_by_id.get(record.id, ("", "", "", ""))[3] or record.pdf_output})
             try:
-                manifest = str(build_batch_manifest(manifest_items, Path(directory),
+                manifest = str(build_batch_manifest(manifest_items, batch_dir,
                                                    detail_exports=detail_exports))
             except Exception as exc:
                 manifest = f"清单生成失败：{exc}"
-            return results, manifest, cancelled, detail_exports
+            zip_path = str(export_naming.create_zip_archive(batch_dir))
+            return results, manifest, cancelled, detail_exports, zip_path
         def complete(result):
-            results, manifest, cancelled, detail_exports = result
+            results, manifest, cancelled, detail_exports, zip_path = result
             by_id = {record.id: record for record in self.records}
             for id_, output, error, *pdf in results:
                 by_id[id_].output, by_id[id_].error = output, error
@@ -3641,7 +4107,8 @@ class App(tk.Tk):
                     pdf_text += "（" + "；".join(
                         f"{entry.get('template', '明细表')}：{entry.get('pdf_error', '')}"
                         for entry in detail_pdf_failed) + "）"
-            self.status.set(f"导出成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}{pdf_text}。输出：{directory}{manifest_text}")
+            self.status.set(f"导出成功 {successful}；失败 {failed}；待配置 {len(blocked)}；跳过 {skipped}{tail}{pdf_text}。"
+                            f"\n输出文件夹：{batch_dir}{manifest_text}\n同名 ZIP：{Path(zip_path).name}")
             details = {}
             for _, _, error, *_ in results:
                 if error:

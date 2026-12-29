@@ -212,8 +212,13 @@ def _summary_page_scope(configs: list[dict]) -> tuple[str, int | None]:
 
 
 def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=None,
-                    progress=None, cancel_event=None) -> dict:
-    """批量为 pdf_dir 顶层每份 PDF 叠图（每张图按各自放置页），输出到 output_dir。"""
+                    progress=None, cancel_event=None, target_stem_for=None,
+                    only_pdfs=None) -> dict:
+    """批量为 PDF 叠图（每张图按各自放置页），输出到 output_dir。
+
+    默认输出文件名与源 PDF 相同；传入 target_stem_for 时按其返回值命名（不含扩展名），
+    并按该目标文件名排序处理；only_pdfs 可限定本次只处理指定 PDF 子集（用于按险种分组导出）。
+    """
     source = Path(pdf_dir).resolve()
     destination = Path(output_dir).resolve()
     if source.is_file():
@@ -226,6 +231,8 @@ def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=
         source_dir = source
     else:
         raise ValueError(f"PDF 文件夹或文件不存在：{pdf_dir}")
+    if only_pdfs is not None:
+        pdfs = [Path(item) for item in only_pdfs]
     if not pdfs:
         raise ValueError("所选 PDF 文件夹里没有 PDF 文件")
     if destination == source_dir:
@@ -235,13 +242,20 @@ def stamp_directory(pdf_dir, output_dir, overlays, page_mode="all", page_number=
     scope = normalize_page_scope(page_mode, page_number)
     configs = normalize_overlay_configs(overlays, scope)
     destination.mkdir(parents=True, exist_ok=True)
+    if target_stem_for is not None:
+        ordered_targets = [(pdf, destination / f"{target_stem_for(pdf)}.pdf") for pdf in pdfs]
+        ordered_targets.sort(key=lambda pair: pair[1].name)
+        pdfs = [pair[0] for pair in ordered_targets]
+        targets_by_path = {str(pair[0]): pair[1] for pair in ordered_targets}
+    else:
+        targets_by_path = {str(pdf): destination / pdf.name for pdf in pdfs}
     results = []
     for index, pdf in enumerate(pdfs, 1):
         if cancel_event is not None and cancel_event.is_set():
             break
         if progress is not None:
-            progress(f"正在叠图 {index}/{len(pdfs)}：{pdf.name}")
-        target = destination / pdf.name
+            progress(f"正在盖章加图 {index}/{len(pdfs)}：{pdf.name}")
+        target = targets_by_path[str(pdf)]
         try:
             pages, stamped = _stamp_pdf_normalized(pdf, target, configs)
             results.append({"file": pdf.name, "status": "成功", "pages": pages,
