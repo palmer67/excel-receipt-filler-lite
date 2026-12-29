@@ -12,7 +12,7 @@ def test_normalize_numeric_text_accepts_fullwidth_and_chinese_dot():
     assert normalize_numeric_text("12.8", decimal=False) == "12"
 
 
-def test_lite_ui_navigation_and_coordinate_input():
+def test_lite_ui_navigation_and_coordinate_input(tmp_path):
     # 同一进程只创建一个 App，避免销毁默认 Tcl 解释器后触发图片缓存失效
     app = App()
     try:
@@ -44,10 +44,15 @@ def test_lite_ui_navigation_and_coordinate_input():
 
         # 手动改了坐标后「恢复默认位置」只还原位置、保留当前图片
         app.stamp_overlays[0]["x"].set("123.45")
-        app.stamp_overlays[0]["image"].set("D:/fake/custom_seal.png")
+        custom_seal = str(tmp_path / "custom_seal.png")
+        app.stamp_overlays[0]["image"].set(custom_seal)
         app.reset_stamp_positions()
         assert float(app.stamp_overlays[0]["x"].get()) == 194.03
-        assert app.stamp_overlays[0]["image"].get() == "D:/fake/custom_seal.png"
+        assert app.stamp_overlays[0]["image"].get() == custom_seal
+
+        # 界面操作触发的自动保存只写入隔离的临时配置，不污染真实 settings.json
+        from excel_entry.runtime import load_settings
+        assert load_settings()["stamp_presets"]["maternity"]["stamp"] == custom_seal
 
         # 坐标框中文句号/全角数字实时净化，不吞正在输入的小数点
         row = app.stamp_overlays[0]
