@@ -17,6 +17,8 @@ from openpyxl.worksheet.page import PageMargins
 
 from .domain import (build_export_name, direction_and_issues, mapped_values, money, save_json,
                      transform_template_values, unique_file)
+from .pdf_template import (export_pdf_receipt, is_pdf_template, validate_pdf_config,
+                           validate_pdf_record)
 from .recognition import Page, load_page_image
 from .template_import import reject_unsupported_shapes
 
@@ -304,6 +306,9 @@ def create_receipt_template(directory: Path, direction: str):
 
 def load_template(path: Path):
     config = json.loads(path.read_text(encoding="utf-8"))
+    if is_pdf_template(config):
+        bg_path = validate_pdf_config(config, path)
+        return config, bg_path
     if config.get("kind") == "detail":
         detail = config.get("detail")
         if not isinstance(detail, dict) or not detail:
@@ -398,6 +403,11 @@ def load_template(path: Path):
 
 
 def export_record(record, config, template_path, directory, common, index, pattern=None):
+    if is_pdf_template(config):
+        if not config.get("mappings_confirmed"):
+            raise ValueError("字段对应关系尚未确认")
+        return export_pdf_receipt(record, config, template_path, directory, common, index,
+                                  pattern=pattern)
     mappings = config.get("mappings", {})
     if not config.get("mappings_confirmed"):
         raise ValueError("字段对应关系尚未确认")
@@ -484,6 +494,8 @@ def validate_record(record, config, common):
     # explicitly mapped and saved.
     if not config.get("mappings_confirmed"):
         return "", {}, ["模板字段对应尚未确认：请先点击主界面的“字段对应”并确认保存"]
+    if is_pdf_template(config):
+        return validate_pdf_record(record, config, common)
     if config.get("kind") == "receipt":
         direction, values, issues = direction_and_issues(record, mappings, common)
         if config.get("direction") and direction != config["direction"]:

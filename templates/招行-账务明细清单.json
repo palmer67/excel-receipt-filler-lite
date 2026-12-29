@@ -1,0 +1,138 @@
+{
+  "name": "招行-账务明细清单",
+  "kind": "statement",
+  "engine": "pdf",
+  "company": "招商银行",
+  "category": "银行对账单",
+  "workbook": "",
+  "required": [],
+  "fields": {},
+  "mappings": {
+    "日期": "交易日期",
+    "业务类型": "业务类型",
+    "票据号": "票据号",
+    "摘要": "摘要",
+    "交易金额": "借方/贷方金额",
+    "余额": "余额",
+    "对手户名": "对手户名",
+    "开户银行": "公共:本方开户行",
+    "账号": "公共:本方账号",
+    "账户名称": "公共:本方户名"
+  },
+  "mappings_confirmed": true,
+  "transforms": {},
+  "pdf": {
+    "background": "pdf_bg/招行-账务明细清单.pdf",
+    "page_width": 595,
+    "page_height": 842,
+    "bank_signature": "招商银行股份有限公司",
+    "header_coords": {
+      "bank_name": [
+        77.0,
+        51.5
+      ],
+      "period": [
+        563.0,
+        51.5
+      ],
+      "account_no": [
+        57.0,
+        73.5
+      ],
+      "account_name": [
+        77.0,
+        93.5
+      ]
+    },
+    "header_fields": [
+      {
+        "field": "开户银行",
+        "source": "公共:本方开户行",
+        "default": ""
+      },
+      {
+        "field": "账号",
+        "source": "公共:本方账号",
+        "default": ""
+      },
+      {
+        "field": "账户名称",
+        "source": "公共:本方户名",
+        "default": ""
+      },
+      {
+        "field": "账单所属期间",
+        "source": "",
+        "default": ""
+      },
+      {
+        "field": "期初余额",
+        "source": "",
+        "default": ""
+      },
+      {
+        "field": "打印时间",
+        "source": "",
+        "default": ""
+      }
+    ],
+    "table": {
+      "rows_per_page": 30,
+      "first_row_baseline": 138.75,
+      "row_pitch": 19.0,
+      "header_top_y": 105.5,
+      "header_bottom_y": 125.5,
+      "fixed_col_x": [
+        32.0,
+        63.86,
+        112.71,
+        165.81
+      ],
+      "right_edge": 563.0,
+      "columns": [
+        {
+          "key": "日期",
+          "header": "日期",
+          "sub": "Date",
+          "align": "center"
+        },
+        {
+          "key": "业务类型",
+          "header": "业务类型",
+          "sub": "Business Type",
+          "align": "center"
+        },
+        {
+          "key": "票据号",
+          "header": "票据号",
+          "sub": "Bill No.",
+          "align": "center"
+        },
+        {
+          "key": "摘要",
+          "header": "摘要",
+          "sub": "Description",
+          "align": "center"
+        },
+        {
+          "key": "交易金额",
+          "header": "借方/贷方金额",
+          "sub": "Debit/Credit Amount",
+          "align": "right"
+        },
+        {
+          "key": "余额",
+          "header": "余额",
+          "sub": "Balance",
+          "align": "right"
+        },
+        {
+          "key": "对手户名",
+          "header": "对手户名",
+          "sub": "Counterparty Account Name",
+          "align": "center"
+        }
+      ]
+    }
+  }
+}

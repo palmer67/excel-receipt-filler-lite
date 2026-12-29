@@ -24,6 +24,7 @@ from .domain import (DEFAULT_FILENAME_PATTERN, FILENAME_FIELDS, Record, Value, b
 from .batch_manifest import build_batch_manifest
 from .editors import PageEditor, WorkbookEditor
 from .excel_input import inspect_excel, read_excel
+from .pdf_template import export_pdf_statement, is_pdf_statement, is_pdf_template
 from .recognition import Page, Recognizer, page_record
 from .runtime import (enforce_offline, load_settings, ocr_available, portable_templates_root,
                       save_settings, user_root)
@@ -172,6 +173,8 @@ def missing_required_mappings(required, mappings):
 
 
 def missing_template_mappings(config, required, mappings):
+    if is_pdf_template(config):
+        return missing_required_mappings(required, mappings)
     if config.get("kind") == "receipt":
         return missing_receipt_mappings(mappings)
     return missing_required_mappings(required, mappings)
@@ -220,15 +223,79 @@ def template_names(templates):
 
 
 def template_kind_hint(templates, name):
-    """返回模板下拉旁的简短类型说明，标明当前选的是回单凭证还是缴费明细表。"""
+    """返回模板下拉旁的简短类型说明，标明当前选的是回单凭证还是缴费明细表/对账单。"""
     names = template_names(templates)
     index = names.index(name) if name in names else None
     kind = templates[index][0].get("kind") if index is not None and index < len(templates) else ""
+    if kind == "statement":
+        return "（银行对账单模板）"
     if kind == "detail":
         return "（缴费明细表，不是回单凭证）"
     if kind == "receipt" or (index is not None and str(name or "").startswith("回单")):
         return "（回单凭证模板）"
     return "（自定义模板）"
+
+
+def template_company(config: dict) -> str:
+    """模板所属公司/机构分组名；未显式配置 company 时按名称/类型合理归类。"""
+    explicit = str(config.get("company") or "").strip()
+    if explicit:
+        return explicit
+    name = str(config.get("name") or "")
+    if "招商银行" in name or name.startswith("招行"):
+        return "招商银行"
+    kind = config.get("kind")
+    if kind == "detail" or any(k in name for k in ("养老", "工伤", "医保", "医疗", "生育")):
+        return "社保缴费"
+    if kind == "receipt":
+        return "通用银行回单"
+    return "其他模板"
+
+
+def template_category(config: dict) -> str:
+    """模板类型分组名（回单凭证 / 缴费明细表 / 银行对账单）。"""
+    kind = config.get("kind")
+    if kind == "receipt":
+        return "回单凭证"
+    if kind == "detail":
+        return "缴费明细表"
+    if kind == "statement":
+        return "银行对账单"
+    return str(config.get("category") or "其他模板")
+
+
+_COMPANY_SORT_ORDER = {"招商银行": 0, "社保缴费": 1, "通用银行回单": 2}
+_CATEGORY_SORT_ORDER = {"回单凭证": 0, "银行对账单": 1, "缴费明细表": 2}
+
+
+def template_group_tree(templates, group_by: str = "company", keyword: str = "") -> list[dict]:
+    """构建可展开树形分组的纯数据：按公司或按类型作为主分组，另一维度作为子分组。
+
+    返回 [{'label': 主分组名, 'children': [{'label': 子分组名, 'indices': [模板下标...]}]}]，
+    搜索关键字匹配模板名、公司名或类型名；空分组自动剔除。
+    """
+    kw = str(keyword or "").strip().lower()
+    outer: dict[str, dict[str, list[int]]] = {}
+    for index, (config, _path) in enumerate(templates):
+        company = template_company(config)
+        category = template_category(config)
+        name = str(config.get("name") or "")
+        if kw and not any(kw in text.lower() for text in (name, company, category)):
+            continue
+        top = company if group_by != "type" else category
+        sub = category if group_by != "type" else company
+        outer.setdefault(top, {}).setdefault(sub, []).append(index)
+
+    outer_order = _COMPANY_SORT_ORDER if group_by != "type" else _CATEGORY_SORT_ORDER
+    result = []
+    for top in sorted(outer, key=lambda k: (outer_order.get(k, 99), k)):
+        subs = outer[top]
+        sub_order = _CATEGORY_SORT_ORDER if group_by != "type" else _COMPANY_SORT_ORDER
+        children = []
+        for sub in sorted(subs, key=lambda k: (sub_order.get(k, 99), k)):
+            children.append({"label": sub, "indices": sorted(subs[sub])})
+        result.append({"label": top, "children": children})
+    return result
 
 
 def template_import_key(config):
@@ -314,12 +381,19 @@ def persist_bundled_template(source_path, user_template_root):
     target_directory.mkdir(parents=True, exist_ok=True)
     target_config = target_directory / source_path.name
     # 只有随程序提供的定义发生变化（升级）时才覆盖本地副本；
-    # 源文件没变就保留用户通过界面保存的修改。摘要同时包含 JSON 与工作簿。
+    # 源文件没变就保留用户通过界面保存的修改。摘要同时包含 JSON、工作簿与 PDF 底图。
     hasher = hashlib.sha1(source_bytes)
-    source_workbook = source_path.parent / source_config["workbook"] if source_config.get("workbook") else None
-    if source_workbook is not None and source_workbook.is_file():
-        hasher.update(b"\0workbook\0")
-        hasher.update(source_workbook.read_bytes())
+    rel_assets = []
+    if source_config.get("workbook"):
+        rel_assets.append(source_config["workbook"])
+    pdf_bg_rel = (source_config.get("pdf") or {}).get("background")
+    if pdf_bg_rel:
+        rel_assets.append(pdf_bg_rel)
+    for rel in rel_assets:
+        asset_path = source_path.parent / rel
+        if asset_path.is_file():
+            hasher.update(f"\0asset\0{rel}\0".encode("utf-8"))
+            hasher.update(asset_path.read_bytes())
     digest = hasher.hexdigest()
     marker = target_directory / ".bundled-sha1"
     try:
@@ -328,8 +402,12 @@ def persist_bundled_template(source_path, user_template_root):
         previous = ""
     if not target_config.exists() or previous != digest:
         shutil.copy2(source_path, target_config)
-        if source_config.get("workbook"):
-            shutil.copy2(source_path.parent / source_config["workbook"], target_directory / source_config["workbook"])
+        for rel in rel_assets:
+            src_asset = source_path.parent / rel
+            if src_asset.is_file():
+                dst_asset = target_directory / rel
+                dst_asset.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_asset, dst_asset)
         try:
             marker.write_text(digest, encoding="utf-8")
         except OSError:
@@ -545,6 +623,9 @@ class App(tk.Tk):
         self.batch_name = tk.StringVar(value="回单批量导出")
         tk.Label(self.batch_area, textvariable=self.batch_name, bg=WINDOW_BG, fg=TEXT_STRONG,
                  font=(FONT_FAMILY, 15, "bold")).pack(side="left")
+        self.template_picker_button = Button(self.batch_area, text="输出模板…", command=self.open_template_picker,
+                                             kind="secondary", bg=WINDOW_BG, height=30)
+        self.template_picker_button.pack(side="left", padx=(16, 0))
         self.export_button = Button(self.batch_area, text="批量导出…", command=self.export_batch,
                                     kind="secondary", bg=WINDOW_BG, height=30)
         self.export_button.pack(side="right")
@@ -597,6 +678,8 @@ class App(tk.Tk):
         tk.Label(template_row, textvariable=self.empty_template_kind, bg=WINDOW_BG, fg=MUTED,
                  font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 0))
         self.empty_template_box.bind("<<ComboboxSelected>>", self.on_empty_template_selected)
+        Button(template_row, text="展开分类…", command=self.open_template_picker,
+               kind="secondary", bg=WINDOW_BG, height=28).pack(side="left", padx=(8, 0))
         self.empty_state.place(relx=0.5, rely=0.44, anchor="center")
         # 筛掉全部记录时的提示：只剩表头会让人以为卡住了
         self.table_hint = tk.Label(card, text="", bg=PANEL_BG, fg=MUTED, font=BODY_FONT)
@@ -2418,14 +2501,17 @@ class App(tk.Tk):
         ], align="right")
 
     def template_settings_menu(self):
-        """模板选择与模板维护放在一处，避免主菜单被十几项模板操作撑长。"""
-        items = [menu_group("当前输出模板")]
-        for index, (config, _path) in enumerate(self.templates):
-            name = config["name"]
-            if len(name) > 18:
-                name = name[:17] + "…"
-            items.append(menu_item(name, lambda i=index: self.choose_template(i),
-                                   checked=index == self.template_index))
+        """模板选择与模板维护放在一处；模板较多时统一走「按公司/类型展开」选择窗，避免菜单超长。"""
+        current_name = (self.templates[self.template_index][0]["name"]
+                        if 0 <= self.template_index < len(self.templates) else "未选择")
+        cur_cfg = self.templates[self.template_index][0] if 0 <= self.template_index < len(self.templates) else {}
+        items = [
+            menu_group("当前输出模板"),
+            menu_item(f"当前：{current_name}", self.open_template_picker, enabled=False),
+            menu_item("选择输出模板（按公司 / 类型展开）…", self.open_template_picker),
+        ]
+        if is_pdf_template(cur_cfg):
+            items.append(menu_item("预览当前 PDF 模板效果与坐标…", self.preview_pdf_template))
         items += [
             menu_sep(),
             menu_group("维护"),
@@ -2437,6 +2523,244 @@ class App(tk.Tk):
             menu_item("导出文件名…", self.edit_filename),
         ]
         MenuPopup.toggle(self.more_button, items, align="right")
+
+    def open_template_picker(self):
+        """按「公司 / 类型」可展开树选择输出模板，支持关键字筛选、默认全部展开。"""
+        if not self.templates:
+            show_info("暂无模板", "尚未加载任何模板。", parent=self)
+            return
+        if not self.claim_dialog("template_picker", "选择输出模板"):
+            return
+        dialog = tk.Toplevel(self)
+        self.track_dialog("template_picker", dialog)
+        apply_window_theme(dialog)
+        dialog.title("选择输出模板（可展开分类）")
+        dialog.geometry("640x560")
+        dialog.minsize(540, 440)
+        dialog.transient(self)
+
+        top = tk.Frame(dialog, bg=DIALOG_BG)
+        top.pack(fill="x", padx=14, pady=(12, 4))
+        group_var = tk.StringVar(value="company")
+        keyword_var = tk.StringVar(value="")
+        tk.Label(top, text="分类方式：", bg=DIALOG_BG, fg=TEXT, font=(FONT_FAMILY, 10)).pack(side="left")
+        ttk.Radiobutton(top, text="按公司分类", variable=group_var, value="company",
+                        command=lambda: rebuild()).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(top, text="按类型分类", variable=group_var, value="type",
+                        command=lambda: rebuild()).pack(side="left")
+
+        search_row = tk.Frame(dialog, bg=DIALOG_BG)
+        search_row.pack(fill="x", padx=14, pady=(2, 6))
+        tk.Label(search_row, text="搜索模板：", bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left")
+        Entry(search_row, textvariable=keyword_var, bg=DIALOG_BG).pack(side="left", fill="x", expand=True)
+
+        tree_frame = tk.Frame(dialog, bg=DIALOG_BG)
+        tree_frame.pack(fill="both", expand=True, padx=14, pady=4)
+        tree = ttk.Treeview(tree_frame, show="tree", selectmode="browse")
+        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        bottom_info = tk.StringVar(value="分组节点：单击左侧三角展开/收起，双击叶子项直接选用；可按公司或类型切换分组。")
+        tk.Label(dialog, textvariable=bottom_info, bg=DIALOG_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9), anchor="w").pack(fill="x", padx=14, pady=(4, 0))
+
+        def rebuild():
+            tree.delete(*tree.get_children())
+            groups = template_group_tree(self.templates, group_by=group_var.get(), keyword=keyword_var.get())
+            current_idx = self.template_index
+            leaf_count = 0
+            for g_idx, group in enumerate(groups):
+                total_in_group = sum(len(c["indices"]) for c in group["children"])
+                g_node = tree.insert("", "end", text=f"{group['label']}（{total_in_group}）", open=True)
+                for s_idx, child in enumerate(group["children"]):
+                    s_node = tree.insert(g_node, "end", text=f"{child['label']}（{len(child['indices'])}）", open=True)
+                    for i in child["indices"]:
+                        cfg = self.templates[i][0]
+                        mark = "● " if i == current_idx else "　"
+                        tree.insert(s_node, "end", iid=f"tpl_{i}", text=f"{mark}{cfg['name']}")
+                        leaf_count += 1
+            if not leaf_count:
+                bottom_info.set("没有匹配搜索关键字的模板。")
+
+        def selected_template_index():
+            sel = tree.selection()
+            if not sel or not sel[0].startswith("tpl_"):
+                return None
+            try:
+                return int(sel[0].split("_", 1)[1])
+            except ValueError:
+                return None
+
+        def on_tree_select(_event=None):
+            idx = selected_template_index()
+            if idx is not None and 0 <= idx < len(self.templates):
+                cfg = self.templates[idx][0]
+                bottom_info.set(f"已选中：{template_company(cfg)} / {template_category(cfg)} — {cfg['name']}"
+                                f"（{template_kind_hint(self.templates, cfg['name'])}）")
+            else:
+                bottom_info.set("分组节点：单击左侧三角展开/收起，双击叶子项直接选用。")
+
+        def confirm(_event=None):
+            idx = selected_template_index()
+            if idx is None or not (0 <= idx < len(self.templates)):
+                show_info("请选择模板", "请点击展开某个分类下的具体模板名称后再确定。", parent=dialog)
+                return
+            self.choose_template(idx)
+            dialog.destroy()
+
+        def on_double_click(event):
+            item_id = tree.identify_row(event.y)
+            if item_id.startswith("tpl_"):
+                confirm()
+            elif item_id:
+                tree.item(item_id, open=not tree.item(item_id, "open"))
+
+        tree.bind("<<TreeviewSelect>>", on_tree_select)
+        tree.bind("<Double-1>", on_double_click)
+        keyword_var.trace_add("write", lambda *_a: rebuild())
+        rebuild()
+
+        bar = tk.Frame(dialog, bg=DIALOG_BG)
+        bar.pack(fill="x", padx=14, pady=(8, 12))
+        Button(bar, text="全部展开", command=lambda: [tree.item(n, open=True) for g in tree.get_children()
+                                                     for n in [g, *tree.get_children(g)]],
+               kind="quiet", bg=DIALOG_BG, height=28).pack(side="left")
+        Button(bar, text="取消", command=dialog.destroy, kind="quiet", bg=DIALOG_BG, height=30).pack(side="right", padx=(8, 0))
+        Button(bar, text="使用此模板", command=confirm, kind="primary", bg=DIALOG_BG, height=30).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+
+    def preview_pdf_template(self):
+        """预览 PDF 坐标模板效果（有记录时取第一条试填，否则显示无底章空白底版）与字段坐标表。"""
+        import base64
+        import tempfile
+        import pymupdf as fitz
+        from .pdf_template import render_pdf_receipt, render_pdf_statement, validate_pdf_record
+
+        index = self.current_template()
+        if index is None:
+            show_info("未选择模板", "请先选择一个模板。", parent=self)
+            return
+        config, bg_path = self.templates[index]
+        if not is_pdf_template(config):
+            self.edit_template()
+            return
+        if not self.claim_dialog("pdf_tpl_preview", "PDF 模板预览"):
+            return
+        dialog = tk.Toplevel(self)
+        self.track_dialog("pdf_tpl_preview", dialog)
+        apply_window_theme(dialog)
+        dialog.title(f"模板效果预览 — {config['name']}（无底章）")
+        dialog.geometry("1080x780")
+        dialog.minsize(920, 620)
+        dialog.transient(self)
+
+        pdf_bytes = None
+        note_text = ""
+        sample_values = {}
+        try:
+            with tempfile.TemporaryDirectory(prefix="pdf_tpl_prev_") as tmp:
+                tmp_pdf = Path(tmp) / "preview.pdf"
+                target_record = next((r for r in self.records if not r.skipped), None) if self.records else None
+                if is_pdf_statement(config):
+                    stmt_recs = []
+                    for r in self.records or []:
+                        if r.skipped:
+                            continue
+                        try:
+                            assigned = self.config_for(r)
+                            if assigned and assigned[0].get("name") == config.get("name"):
+                                stmt_recs.append(r)
+                        except Exception:
+                            pass
+                    if not stmt_recs and self.records:
+                        stmt_recs = [r for r in self.records if not r.skipped]
+                    if stmt_recs:
+                        render_pdf_statement(stmt_recs, config, bg_path, self.common, tmp_pdf)
+                        note_text = f"已用当前批次 {len(stmt_recs)} 条记录试填对账单首页预览（未带印章）；各页自动按每页 30 行分页。"
+                    else:
+                        from .pdf_template import _open_bg
+                        bg_doc = _open_bg(bg_path)
+                        bg_doc.save(str(tmp_pdf))
+                        bg_doc.close()
+                        note_text = "当前尚未导入记录，显示无底章空白底版与表头结构。导入流水数据后此处会显示试填效果。"
+                elif target_record is not None:
+                    _, sample_values, val_issues = validate_pdf_record(target_record, config, self.common)
+                    if not val_issues:
+                        render_pdf_receipt(target_record, config, bg_path, self.common, tmp_pdf)
+                        note_text = f"已用第 1 条记录试填预览（未带印章）；目标位置以原稿坐标精确对齐。"
+                    else:
+                        from .pdf_template import _open_bg
+                        bg_doc = _open_bg(bg_path)
+                        bg_doc.save(str(tmp_pdf))
+                        bg_doc.close()
+                        note_text = f"首条记录暂不满足试填条件（{'；'.join(val_issues)}），显示无底章空白底版。"
+                else:
+                    from .pdf_template import _open_bg
+                    bg_doc = _open_bg(bg_path)
+                    bg_doc.save(str(tmp_pdf))
+                    bg_doc.close()
+                    note_text = "当前尚未导入记录，显示无底章空白底版与坐标位置。导入数据后此处会显示首条试填效果。"
+                doc = fitz.open(tmp_pdf)
+                try:
+                    if is_pdf_statement(config):
+                        pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.0, 1.0),
+                                               clip=fitz.Rect(10, 8, 585, 590), alpha=False)
+                    else:
+                        pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.22, 1.22),
+                                               clip=fitz.Rect(10, 8, 585, 295), alpha=False)
+                    pdf_bytes = pix.tobytes("png")
+                finally:
+                    doc.close()
+        except Exception as exc:
+            dialog.destroy()
+            show_error("预览失败", str(exc), parent=self)
+            return
+
+        tk.Label(dialog, text=note_text, bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9),
+                 wraplength=1040, justify="left", anchor="w").pack(fill="x", padx=12, pady=(10, 4))
+        body = tk.Frame(dialog, bg=WINDOW_BG)
+        body.pack(fill="both", expand=True, padx=12, pady=(4, 8))
+        # 先固定右侧坐标表宽度，避免左侧大图把坐标表挤出可视区域
+        right = tk.Frame(body, bg=WINDOW_BG, width=316)
+        right.pack(side="right", fill="y", padx=(10, 0))
+        right.pack_propagate(False)
+        left = tk.Frame(body, bg=PANEL_BG, highlightthickness=1, highlightbackground=BORDER)
+        left.pack(side="left", fill="both", expand=True)
+        photo = tk.PhotoImage(data=base64.b64encode(pdf_bytes).decode("ascii"))
+        lbl = tk.Label(left, image=photo, bg=PANEL_BG)
+        lbl.image = photo
+        lbl.pack(padx=6, pady=6)
+        tk.Label(right, text="模板字段与坐标（pt）", bg=WINDOW_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 10, "bold"), anchor="w").pack(fill="x")
+        cols = ("field", "pos", "value")
+        ftree = ttk.Treeview(right, columns=cols, show="headings", height=24)
+        ftree.heading("field", text="字段")
+        ftree.heading("pos", text="X, Y")
+        ftree.heading("value", text="试填值")
+        ftree.column("field", width=76)
+        ftree.column("pos", width=82)
+        ftree.column("value", width=140)
+        ftree.pack(fill="both", expand=True, pady=(4, 6))
+        pdf_cfg = config["pdf"]
+        if is_pdf_statement(config):
+            for c_idx, col in enumerate(pdf_cfg["table"]["columns"]):
+                ftree.insert("", "end", values=(col["key"], f"第{c_idx + 1}列", col.get("header", "")))
+        else:
+            for field, spec in pdf_cfg.get("positions", {}).items():
+                ftree.insert("", "end", values=(field, f"{spec['x']:.1f}, {spec['y']:.1f}",
+                                                 str(sample_values.get(field, "") or "")[:20]))
+        bar = tk.Frame(dialog, bg=WINDOW_BG)
+        bar.pack(fill="x", padx=12, pady=(0, 10))
+        Button(bar, text="关闭", command=dialog.destroy, kind="quiet", bg=WINDOW_BG, height=30).pack(side="right")
+
+        def go_mapping():
+            dialog.destroy()
+            self.mapping()
+
+        Button(bar, text="调整字段对应…", command=go_mapping, kind="secondary", bg=WINDOW_BG, height=30).pack(side="right", padx=(0, 8))
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
     def choose_template(self, index):
         if not (0 <= index < len(self.templates)):
@@ -3048,6 +3372,13 @@ class App(tk.Tk):
             data = json.loads(target_json.read_text(encoding="utf-8"))
             data["workbook"] = book_path.name
             target_json.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        bg_rel = (config.get("pdf") or {}).get("background")
+        if bg_rel:
+            src_bg = (path.parent / bg_rel).resolve()
+            if src_bg.is_file():
+                dst_bg = folder / bg_rel
+                dst_bg.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_bg, dst_bg)
         self._load_template(target_json)
         return target_json
 
@@ -3214,6 +3545,9 @@ class App(tk.Tk):
         index = self.current_template()
         if index is not None:
             config, path = self.templates[index]
+            if is_pdf_template(config):
+                self.preview_pdf_template()
+                return
             key = f"template:{self.template_paths[index]}"
             if not self.claim_dialog(key, "模板校正"):
                 return
@@ -3269,6 +3603,8 @@ class App(tk.Tk):
             return
         config = self.templates[index][0]
         is_detail = config.get("kind") == "detail"
+        is_pdf = is_pdf_template(config)
+        mapping_only = is_detail or is_pdf
         if not self.claim_dialog("mapping", "字段对应"):
             return
         dialog = tk.Toplevel(self)
@@ -3296,7 +3632,10 @@ class App(tk.Tk):
 
         picker.bind("<<ComboboxSelected>>", switch_template)
 
-        if is_detail:
+        if is_pdf:
+            hint = ("PDF 原稿坐标模板：版式坐标已锁定为原稿位置。逐行选中字段，在下方「来源」选择或输入对应的源 Excel 列名；"
+                    "也可填 公共:本方户名 或 固定:内容。留空来源的字段会自动尝试同名/常见别名源列或模板默认值。")
+        elif is_detail:
             hint = "明细表模板：表格列出全部版式明细列，逐行选中后选择对应的来源 Excel 列。无表头列显示为「列N」，可直接在来源框输入或选择；保存后写回模板 JSON。"
         elif config.get("fields"):
             hint = "已按列名预填候选对应，请逐项核对后保存。可输入 公共:本方户名 或 固定:内容；编号不会自动互相替代。"
@@ -3308,7 +3647,10 @@ class App(tk.Tk):
                  wraplength=980, justify="left", anchor="w").pack(fill="x", padx=12, pady=8)
         tk.Frame(band, bg=BORDER, height=1).pack(fill="x")
         tree = ttk.Treeview(dialog, columns=("field", "cell", "source", "required"), show="headings")
-        if is_detail:
+        if is_pdf:
+            columns_spec = (("field", "模板字段", 180), ("cell", "版式位置", 150),
+                            ("source", "来源 Excel 列 / 公共值 / 固定值（可直接输入）", 520), ("required", "必填", 70))
+        elif is_detail:
             columns_spec = (("field", "明细列", 180), ("cell", "版式列", 120),
                             ("source", "来源 Excel 列（可直接输入列名）", 520), ("required", "必填", 70))
         else:
@@ -3318,7 +3660,13 @@ class App(tk.Tk):
             tree.heading(key, text=label)
             tree.column(key, width=width)
         tree.pack(fill="both", expand=True, padx=10, pady=(10, 0))
-        if is_detail:
+        if is_pdf:
+            if is_pdf_statement(config):
+                fields = {col["key"]: f"第{i + 1}列" for i, col in enumerate(config["pdf"]["table"]["columns"])}
+            else:
+                fields = {field: f"({spec['x']:.1f}, {spec['y']:.1f})"
+                          for field, spec in config["pdf"].get("positions", {}).items()}
+        elif is_detail:
             # 明细表的版式列由模板 detail.columns 决定，这里只调整每列取哪个源列。
             fields = {field: f"{col}列"
                       for col, field in (config.get("detail", {}).get("columns", {})).items()}
@@ -3327,7 +3675,7 @@ class App(tk.Tk):
         mappings = dict(config.get("mappings", {}))
         required = set(config.get("required", []))
         sheet_names = []
-        if not is_detail:
+        if not mapping_only:
             try:
                 book = load_workbook(self.templates[index][1], read_only=True)
                 try:
@@ -3339,7 +3687,7 @@ class App(tk.Tk):
                 dialog.destroy()
                 return
         sheet_var = tk.StringVar(value=config.get("sheet", sheet_names[0] if sheet_names else ""))
-        if config.get("kind") == "receipt":
+        if config.get("kind") == "receipt" and not is_pdf:
             for field in ("对方户名", "对方账号", "对方开户行", "本方户名", "本方账号", "本方开户行", "转入金额", "转出金额", "回单类型"):
                 fields.setdefault(field, "")
         sources = sorted({key for record in self.records for key in record.fields})
@@ -3352,8 +3700,9 @@ class App(tk.Tk):
         Button(controls, text="应用此行", command=lambda: apply(), kind="secondary", bg=WINDOW_BG,
                height=30).pack(side="right", padx=(6, 0))
         ttk.Checkbutton(controls, text="必填", variable=required_var).pack(side="right")
-        if is_detail:
-            tk.Label(controls, text="先选中明细列，再选择来源列", bg=WINDOW_BG, fg=MUTED,
+        if mapping_only:
+            tip_text = ("先选中模板字段，再选择来源列" if is_pdf else "先选中明细列，再选择来源列")
+            tk.Label(controls, text=tip_text, bg=WINDOW_BG, fg=MUTED,
                      font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 12))
         else:
             if len(sheet_names) > 1:
@@ -3389,7 +3738,7 @@ class App(tk.Tk):
             field = name_var.get().strip()
             if not field:
                 return
-            if not is_detail:
+            if not mapping_only:
                 fields[field] = cell_var.get().strip()
             mappings[field] = source_var.get().strip()
             if required_var.get():
@@ -3410,6 +3759,33 @@ class App(tk.Tk):
                 required.discard(field)
             refresh()
         def save():
+            if is_pdf:
+                missing = missing_required_mappings(required, mappings)
+                if missing:
+                    show_warning("字段对应未完成", "以下必需字段尚未指定来源：\n" + "、".join(missing) +
+                                 "\n\n请在表格中选中该字段，选择或输入来源 Excel 列名后再保存。", parent=dialog)
+                    return
+                try:
+                    updated = deepcopy(config)
+                    updated["mappings"] = {key: value for key, value in mappings.items() if value}
+                    updated["required"] = sorted(required)
+                    updated["mappings_confirmed"] = True
+                    temporary = self.template_paths[index].with_suffix(".validate.json")
+                    try:
+                        save_json(temporary, updated)
+                        load_template(temporary)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    save_json(self.template_paths[index], updated)
+                    self.reload_templates()
+                    for record in self.records:
+                        record.output = record.error = record.pdf_output = record.pdf_error = ""
+                    dialog.destroy()
+                    self.refresh_records()
+                    self.status.set("字段对应已保存，已写回 PDF 模板配置。")
+                except Exception as exc:
+                    show_error("字段对应无效", str(exc), parent=dialog)
+                return
             if is_detail:
                 missing = missing_required_mappings(required, mappings)
                 if missing:
@@ -3475,12 +3851,12 @@ class App(tk.Tk):
                     self.status.set("字段对应已保存，并同步到汇入、汇出模板。")
             except Exception as exc:
                 show_error("字段对应无效", str(exc), parent=dialog)
-        if not is_detail:
+        if not mapping_only:
             Button(buttons, text="填入同名候选（仍需核对）", command=suggest, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left")
             Button(buttons, text="删除字段", command=delete, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=8)
             Button(buttons, text="按列名重新匹配", command=suggest, kind="secondary", bg=WINDOW_BG, height=30).pack(side="left", padx=8)
         Button(buttons, text="确认对应并保存", command=save, kind="primary", bg=WINDOW_BG, height=30).pack(side="right")
-        if not is_detail:
+        if not mapping_only:
             for field, source in suggest_field_mappings(fields, sources, self.common).items():
                 mappings.setdefault(field, source)
         refresh()
@@ -3501,15 +3877,26 @@ class App(tk.Tk):
 
     def update_template_hint(self):
         """底栏只说这一批会用哪张模板；具体一笔用了哪张，在该行展开里看。"""
+        index = self.current_template()
+        picker_btn = getattr(self, "template_picker_button", None)
+        if picker_btn is not None:
+            try:
+                if index is not None and 0 <= index < len(self.templates):
+                    cfg_name = self.templates[index][0]["name"]
+                    short_name = cfg_name if len(cfg_name) <= 18 else cfg_name[:17] + "…"
+                    picker_btn.set_text(f"模板：{short_name} ▾")
+            except Exception:
+                pass
         if not self.records:
             self.template_hint.set("")
             return
-        index = self.current_template()
         if index is None:
             self.template_hint.set("输出模板：尚未选择")
             return
         config = self.templates[index][0]
-        if config.get("kind") != "receipt":
+        if is_pdf_template(config):
+            self.template_hint.set(f"输出模板：{config['name']}（{template_category(config)}）")
+        elif config.get("kind") != "receipt":
             self.template_hint.set(f"输出模板：{config['name']}")
         elif not config.get("mappings_confirmed"):
             self.template_hint.set("输出模板：请先完成字段对应")
@@ -3914,7 +4301,17 @@ class App(tk.Tk):
             month = export_naming.extract_month(common["缴费期间"])
             if month:
                 months.append(month)
-        ins_full = ins_candidates[0][0] if ins_candidates else "社保回单"
+        job_cfgs = [(t[0] or {}) for _i, _r, t in jobs if t]
+        is_pure_statement = bool(job_cfgs) and all(c.get("kind") == "statement" for c in job_cfgs)
+        is_pure_bank_pdf = bool(job_cfgs) and all(is_pdf_template(c) for c in job_cfgs)
+        if ins_candidates:
+            ins_full = ins_candidates[0][0]
+        elif is_pure_statement:
+            ins_full = "银行流水"
+        elif is_pure_bank_pdf:
+            ins_full = "银行回单"
+        else:
+            ins_full = "社保回单"
         months.sort()
         span_default = f"{months[0]}-{months[-1]}" if months else ""
 
@@ -3943,7 +4340,8 @@ class App(tk.Tk):
         def refresh_preview(*_args):
             preview_var.set(computed_folder_name())
 
-        for offset, (label, var) in enumerate((("单位简称", unit_var), ("险种", ins_var),
+        type_label = "险种" if ins_candidates else ("业务类型" if is_pure_bank_pdf else "险种")
+        for offset, (label, var) in enumerate((("单位简称", unit_var), (type_label, ins_var),
                                                ("月份范围", span_var)), start=1):
             tk.Label(dialog, text=label, bg=DIALOG_BG, fg=TEXT, font=(FONT_FAMILY, 10)).grid(
                 row=offset, column=0, sticky="w", padx=(18, 10), pady=5)
@@ -3991,10 +4389,13 @@ class App(tk.Tk):
             if record.skipped or record.pdf_output or (retry and not record.pdf_error):
                 skipped += 1
                 continue
-            if not record.output or not Path(record.output).is_file():
-                blocked[record.id] = "请先导出 XLSX，再转换 PDF"
-            elif not template:
+            if not template:
                 blocked[record.id] = "没有可用的输出模板"
+            elif is_pdf_template(template[0]):
+                # PDF 原稿坐标模板直接生成矢量 PDF，无需先导出 XLSX 或经过 WPS
+                jobs.append((index, deepcopy(record), deepcopy(template)))
+            elif not record.output or not Path(record.output).is_file():
+                blocked[record.id] = "请先导出 XLSX，再转换 PDF"
             else:
                 jobs.append((index, deepcopy(record), deepcopy(template)))
         if not jobs:
@@ -4003,7 +4404,8 @@ class App(tk.Tk):
         directory = filedialog.askdirectory(parent=self, title="选择回单 PDF 保存位置（自动新建批次文件夹与同名 ZIP）")
         if not directory:
             return
-        batch_dir = self._ask_receipt_batch_folder(directory, jobs, common, "回单PDF")
+        pure_stmt_pdf = bool(jobs) and all(t and is_pdf_statement(t[0]) for _i, _r, t in jobs)
+        batch_dir = self._ask_receipt_batch_folder(directory, jobs, common, "对账单PDF" if pure_stmt_pdf else "回单PDF")
         if batch_dir is None:
             self.status.set("已取消导出（未确认文件夹命名）。")
             return
@@ -4012,14 +4414,35 @@ class App(tk.Tk):
         def work(progress):
             results = []
             cancelled = 0
+            # PDF 对账单模板整批合并为一份多页 PDF
+            stmt_jobs = [(i, r, t) for i, r, t in jobs if t and is_pdf_statement(t[0])]
+            handled_ids = set()
+            for _st, _records in (group_detail_jobs(stmt_jobs) if stmt_jobs else []):
+                try:
+                    _cfg, _bg = _st[0], _st[1]
+                    stmt_pdf, _summary = export_pdf_statement(
+                        _records, _cfg, _bg, batch_dir, common, stem=_cfg.get("name"))
+                    for rec in _records:
+                        results.append((rec.id, str(stmt_pdf), ""))
+                        handled_ids.add(rec.id)
+                except Exception as exc:
+                    for rec in _records:
+                        results.append((rec.id, "", str(exc)))
+                        handled_ids.add(rec.id)
             for index, record, template in jobs:
+                if record.id in handled_ids:
+                    continue
                 if self.cancel_event.is_set():
                     cancelled = len(jobs) - len(results)
                     break
                 progress(f"转换第 {index} 条 PDF")
                 destination = batch_dir / f"{index:03d}_{record.id[:8]}.pdf"
                 try:
-                    output = convert_excel_to_pdf(record.output, destination)
+                    if template and is_pdf_template(template[0]):
+                        output = export_record(record, template[0], template[1], batch_dir, common, index,
+                                               pattern=self.filename_pattern)
+                    else:
+                        output = convert_excel_to_pdf(record.output, destination)
                     results.append((record.id, str(output), ""))
                 except Exception as exc:
                     results.append((record.id, "", str(exc)))
@@ -4097,7 +4520,8 @@ class App(tk.Tk):
             parent=self, title="选择回单保存位置（自动在其下新建规范命名的批次文件夹与同名 ZIP）")
         if not directory:
             return
-        batch_dir = self._ask_receipt_batch_folder(directory, jobs, common, "回单")
+        pure_stmt_jobs = bool(jobs) and all(t and is_pdf_statement(t[0]) for _i, _r, t in jobs)
+        batch_dir = self._ask_receipt_batch_folder(directory, jobs, common, "对账单" if pure_stmt_jobs else "回单")
         if batch_dir is None:
             self.status.set("已取消导出（未确认文件夹命名）。")
             return
@@ -4108,6 +4532,51 @@ class App(tk.Tk):
             cancelled = 0
             detail_jobs = [(i, r, t) for i, r, t in jobs if t and t[0].get("kind") == "detail"]
             detail_exports = []
+            statement_jobs = [(i, r, t) for i, r, t in jobs if t and is_pdf_statement(t[0])]
+            for _st_tpl, _st_records in (group_detail_jobs(statement_jobs) if statement_jobs else []):
+                progress("导出银行对账单 PDF")
+                _cfg, _bg = _st_tpl[0], _st_tpl[1]
+                try:
+                    month = ""
+                    for r in _st_records:
+                        if hasattr(r, "fields"):
+                            for k, f in r.fields.items():
+                                if any(w in k for w in ("日期", "时间")):
+                                    month = export_naming.extract_month(str(getattr(f, "text", "") or "")) or (
+                                        export_naming.normalize_yyyymm(str(getattr(f, "text", "") or "")))
+                                    if month:
+                                        break
+                        if month:
+                            break
+                    stem = f"{_cfg.get('name', '账务明细清单')}_{month}" if month else _cfg.get("name", "账务明细清单")
+                    stmt_pdf, summary = export_pdf_statement(_st_records, _cfg, _bg, batch_dir, common, stem=stem)
+                    detail_exports.append({
+                        "label": "对账单",
+                        "template": _cfg.get("name", ""),
+                        "template_path": str(_bg),
+                        "xlsx": "", "pdf": str(stmt_pdf),
+                        "status": "成功", "pdf_status": "成功", "pdf_error": "",
+                        "records": len(_st_records), "rows": summary.get("rows", len(_st_records)),
+                        "amount": "", "totals": {},
+                    })
+                    for record in _st_records:
+                        result = (record.id, str(stmt_pdf), "", str(stmt_pdf), "")
+                        results.append(result)
+                        result_by_id[record.id] = result
+                except Exception as exc:
+                    detail_exports.append({
+                        "label": "对账单",
+                        "template": _cfg.get("name", ""),
+                        "template_path": "",
+                        "xlsx": "", "pdf": "", "status": "失败", "reason": str(exc),
+                        "pdf_status": "失败", "pdf_error": str(exc),
+                        "records": len(_st_records), "rows": 0,
+                        "amount": "", "totals": {},
+                    })
+                    for record in _st_records:
+                        result = (record.id, "", str(exc), "", "")
+                        results.append(result)
+                        result_by_id[record.id] = result
             if detail_jobs:
                 # 明细表按模板分组：每组整批填一份 xlsx 工作簿，再经 pdf_export 整簿转 PDF。
                 progress("导出明细表")
@@ -4159,7 +4628,7 @@ class App(tk.Tk):
                             results.append(result)
                             result_by_id[record.id] = result
             for index, record, template in jobs:
-                if template and template[0].get("kind") == "detail":
+                if template and (template[0].get("kind") == "detail" or is_pdf_statement(template[0])):
                     continue
                 if self.cancel_event.is_set():
                     cancelled = len(jobs) - len(results)
@@ -4171,12 +4640,15 @@ class App(tk.Tk):
                     else:
                         path = export_record(record, template[0], template[1], batch_dir, common, index,
                                              pattern=self.filename_pattern)
-                    result = (record.id, str(path), "", "")
+                    if template and is_pdf_template(template[0]):
+                        result = (record.id, str(path), "", str(path), "")
+                    else:
+                        result = (record.id, str(path), "", "")
                 except Exception as exc:
                     result = (record.id, "", str(exc), "")
                 results.append(result)
                 result_by_id[record.id] = result
-            detail_ids = {record.id for _, record, _ in detail_jobs}
+            detail_ids = {record.id for _, record, _ in detail_jobs} | {record.id for _, record, _ in statement_jobs}
             manifest_items = []
             for item in manifest_snapshots:
                 record = item["record"]

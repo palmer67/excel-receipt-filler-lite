@@ -304,3 +304,12 @@ PDF 里为 ArialMT 9.95pt 常规，与 Helvetica 度量兼容），数字后 `&"
 记住的末行超出当前工作表时自动退回本表最后一条数据行。空状态界面也有「输出模板」
 下拉，可先选好模板再点「导入客户 Excel」；预填参数与导入成功后记住的参数都记到
 该模板名下。
+
+## PDF 原稿坐标模板（`engine: "pdf"`）
+
+当客户要求与原 PDF 单据像素级对齐、且不经过 Excel/WPS 中转时，可使用 PDF 坐标模板：
+
+- JSON 配置 `"engine": "pdf"`、`"kind": "receipt"`（或对账单 `"statement"`），`pdf.background` 指向去章后的矢量底版 PDF（相对 JSON 所在目录）。用 `tools/build_cmb_templates.py` 可从原稿 PDF 抠出背景、Logo、外框和静态标签并提取每个字段的原字符 `(x, y, size)` 生成配置。
+- 回单字段坐标写在 `pdf.positions`：`{"x": 95.79, "y": 77.15, "size": 8.47, "font": "song", "source": "...", "transform": "cny_lower", "max_width": 138.08}`。`font` 取 `song` / `times` / `times_bold`；`transform` 支持 `cny_lower`（CNY 千分位两位小数）、`cny_upper`（人民币大写）、`date_cn`（中文年月日）、`ymd_compact`、`amount_signed`、`rate_percent` 等。`max_width` 超宽时按比例缩字号。
+- 对账单字段写在 `pdf.table.columns`，配置 `rows_per_page`（默认 30）、`first_row_baseline`、`row_pitch`、`fixed_col_x`、`right_edge`、`header_coords` 等；支持长文本两行折行、末页页脚随最后一行整体上移、上页余额与期末余额自动衔接。
+- 首次启动时 `persist_bundled_template` 会把 JSON 和 `pdf.background` 一并复制到 `%LOCALAPPDATA%\ExcelEntryOffline\templates\bundled\<名称>\`，用户改字段对应只改用户目录副本，不污染程序目录。选择界面按 `company`（公司）与 `category`/`kind`（类型）自动生成可展开两层树。
