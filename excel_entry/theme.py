@@ -56,6 +56,51 @@ TITLE_FONT = (FONT_FAMILY, 12)
 DARK_TITLEBAR = False
 
 
+def _make_check_images(root: tk.Misc) -> dict[str, tk.PhotoImage]:
+    """生成高清复选框指示图标，替换 clam 默认的「方框打叉」样式。
+
+    返回 unchecked / checked / unchecked_disabled / checked_disabled 四张图，
+    引用挂在 root 上防止被 GC 回收。
+    """
+    from PIL import Image, ImageDraw, ImageTk
+
+    scale = 4
+    box_size = 17
+    width, height = 23, 19  # 右侧 6px 透明边距作为图标与文字的间距
+    canvas_w, canvas_h = width * scale, height * scale
+
+    def render(bg: str, border: str, check_color: str | None, border_w: int = 1.4) -> tk.PhotoImage:
+        img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        pad_x, pad_y = 1 * scale, 1 * scale
+        box = (pad_x, pad_y, pad_x + (box_size - 2) * scale, pad_y + (box_size - 2) * scale)
+        radius = 4 * scale
+        if border:
+            draw.rounded_rectangle(box, radius=radius, fill=bg, outline=border,
+                                   width=max(1, int(round(border_w * scale))))
+        else:
+            draw.rounded_rectangle(box, radius=radius, fill=bg)
+        if check_color:
+            pts = [(4.8 * scale, 9.4 * scale), (7.6 * scale, 12.2 * scale),
+                   (13.4 * scale, 5.8 * scale)]
+            draw.line(pts, fill=check_color, width=int(2.1 * scale), joint="curve")
+            # 圆头线帽，让对勾两端更圆润
+            r = 1.05 * scale
+            for cx, cy in (pts[0], pts[-1]):
+                draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=check_color)
+        img = img.resize((width, height), Image.LANCZOS)
+        return ImageTk.PhotoImage(img, master=root)
+
+    images = {
+        "unchecked": render(PANEL_BG, "#94A3B8", None),
+        "checked": render(ACCENT, ACCENT, "#FFFFFF"),
+        "unchecked_disabled": render("#F1F5F9", "#CBD5E1", None),
+        "checked_disabled": render("#BFDBFE", "#BFDBFE", "#FFFFFF"),
+    }
+    root._check_indicator_images = images  # noqa: SLF001  # 持有引用避免垃圾回收
+    return images
+
+
 def apply_theme(root: tk.Misc) -> ttk.Style:
     """Apply the shared light ttk palette and return the configured style."""
     root.configure(background=WINDOW_BG)
@@ -107,8 +152,36 @@ def apply_theme(root: tk.Misc) -> ttk.Style:
                     darkcolor=BORDER, arrowcolor=MUTED)
     style.map("TCombobox", fieldbackground=[("readonly", INPUT_BG)],
               foreground=[("readonly", TEXT)], background=[("readonly", INPUT_BG)])
-    for name, bg in (("TCheckbutton", WINDOW_BG), ("Card.TCheckbutton", PANEL_BG),
-                     ("TRadiobutton", WINDOW_BG), ("Card.TRadiobutton", PANEL_BG)):
+    check_imgs = _make_check_images(root)
+    # clam 默认布局里 Checkbutton.indicator 画「方框叉号」，而 -image 选项画在 label 内。
+    # 因此把 indicator 从布局中移除，仅用 label 左侧的自定义图片，避免同时出现两个图标。
+    clean_layout = [
+        ("Checkbutton.padding", {
+            "sticky": "nswe",
+            "children": [
+                ("Checkbutton.focus", {
+                    "side": "left", "sticky": "w",
+                    "children": [("Checkbutton.label", {"sticky": "nswe"})],
+                })
+            ],
+        })
+    ]
+    for name, bg in (("TCheckbutton", WINDOW_BG), ("Card.TCheckbutton", PANEL_BG)):
+        style.layout(name, clean_layout)
+        style.configure(name, background=bg, foreground=TEXT, font=(FONT_FAMILY, 10),
+                        focuscolor=bg, padding=(0, 2), anchor="w", compound="left")
+        # 列表从上到下优先匹配：禁用选中 → 禁用未选 → 选中 → 默认未选
+        style.map(name, image=[
+            ("disabled selected", check_imgs["checked_disabled"]),
+            ("disabled", check_imgs["unchecked_disabled"]),
+            ("selected", check_imgs["checked"]),
+            ("", check_imgs["unchecked"]),
+        ], background=[
+            ("active", bg),
+        ], foreground=[
+            ("disabled", WEAK), ("active", TEXT_STRONG),
+        ])
+    for name, bg in (("TRadiobutton", WINDOW_BG), ("Card.TRadiobutton", PANEL_BG)):
         style.configure(name, background=bg, foreground=TEXT, font=(FONT_FAMILY, 9),
                         focuscolor=bg, indicatorcolor=INPUT_BG, indicatormargin=(0, 0, 4, 0))
         style.map(name,
