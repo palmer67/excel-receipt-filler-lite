@@ -17,21 +17,34 @@ def test_lite_ui_navigation_and_coordinate_input(tmp_path):
     app = App()
     try:
         app.update_idletasks()
-        # 精简版去掉「图片 / PDF 提取」导航，默认落在「缴费明细批量」
-        assert set(app.page_labels.keys()) == {"batch", "stamp", "fill"}
-        assert app.current_page == "batch"
-        assert app.batch_detail_tab.winfo_manager() == "pack"
+        # 顶栏只保留「批量做单」与「工具箱」两个一级入口，默认落在「批量做单 · 银行回单/流水」
+        assert set(app.page_labels.keys()) == {"work", "tools"}
+        assert app.current_page == "work"
+        assert app.work_mode == "receipt"
+        assert app.work_tab.winfo_manager() == "pack"
+        assert app.fill_tab.winfo_manager() == "pack"
+        assert app.batch_detail_tab.winfo_manager() == ""
         assert app.convert_tab.winfo_manager() == ""
 
-        # 旧入口若尝试跳转 convert，自动回落到批量页；隐藏容器里的下拉框文字必须正常显示
+        # 旧入口若尝试跳转 convert，自动回落到批量做单页
         app.switch_page("convert")
-        assert app.current_page == "batch"
+        assert app.current_page == "work"
         assert app.batch_template_box.get() == app.batch_template_choice.get() != ""
         app.switch_page("stamp")
         app.update()
+        assert app.current_page == "tools"
+        assert app.stamp_tab.winfo_ismapped()
         assert app.stamp_preset_box.get() == "养老保险"
-        # 非回单页隐藏存档按钮
+        # 非批量做单页隐藏存档按钮与模板设置按钮
         assert app.progress_button.winfo_manager() == ""
+        assert app.work_settings_button.winfo_manager() == ""
+
+        # 旧键 batch 映射到批量做单里的社保缴费明细模式
+        app.switch_page("batch")
+        app.update()
+        assert app.current_page == "work" and app.work_mode == "detail"
+        assert app.batch_detail_tab.winfo_manager() == "pack"
+        assert app.fill_tab.winfo_manager() == ""
 
         # 切换险种下拉立即自动套用位置与图片，无需再手动点「套用预设」也不弹模态框
         app.stamp_preset_choice.set("生育保险")
@@ -63,15 +76,16 @@ def test_lite_ui_navigation_and_coordinate_input(tmp_path):
         row["page"].set("２")
         assert row["page"].get() == "2"
 
-        # 回单批量导出功能完整保留在「回单模板填写」页，默认模板为回单类
+        # 回单导出功能完整保留在「批量做单 · 银行回单/流水」模式下，默认模板为回单类
         app.switch_page("fill")
-        assert app.current_page == "fill"
+        assert app.current_page == "work" and app.work_mode == "receipt"
         assert app.progress_button.winfo_manager() == "pack"
+        assert app.work_settings_button.winfo_manager() == "pack"
         tpl_idx = app.current_template()
         assert tpl_idx is not None and app.templates[tpl_idx][0].get("kind") == "receipt"
         assert "回单" in app.empty_template_kind.get()
-        assert app.export_button.winfo_exists()
-        assert app.export_button.itemcget(app.export_button._text_id, "text") == "批量导出…"
+        assert app.work_export_button.winfo_exists()
+        assert app.work_export_button.itemcget(app.work_export_button._text_id, "text") == "批量导出…"
 
         # 隐藏的旧 convert 页仍可供底层存档恢复写入 page_tree
         assert app.page_tree.winfo_exists()

@@ -25,6 +25,25 @@
   },
   "mappings_confirmed": true,
   "transforms": {},
+  "routing": [
+    {
+      "priority": 50,
+      "any": [
+        "汇入",
+        "来账"
+      ],
+      "direction_not": "汇出"
+    },
+    {
+      "priority": 45,
+      "any": [
+        "收款"
+      ],
+      "field": "btype",
+      "direction_not": "汇出"
+    }
+  ],
+  "routing_fallback": true,
   "pdf": {
     "background": "pdf_bg/招行-汇入汇款.pdf",
     "page_width": 595,
@@ -201,5 +220,23 @@
         "max_width": 60
       }
     }
+  },
+  "field_aliases": {
+    "交易日期": [
+      "记账日期",
+      "交易时间"
+    ],
+    "对方户名": [
+      "交易对手名称",
+      "对方单位名称"
+    ],
+    "交易金额": [
+      "发生额",
+      "交易发生额"
+    ],
+    "票据号": [
+      "凭证号码",
+      "业务参考号"
+    ]
   }
 }

@@ -25,6 +25,16 @@
   },
   "mappings_confirmed": true,
   "transforms": {},
+  "routing": [
+    {
+      "priority": 90,
+      "any": [
+        "结息",
+        "利息"
+      ]
+    }
+  ],
+  "routing_fallback": false,
   "pdf": {
     "background": "pdf_bg/招行-活期结息.pdf",
     "page_width": 595,
@@ -226,5 +236,23 @@
         "max_width": 60
       }
     }
+  },
+  "field_aliases": {
+    "交易日期": [
+      "记账日期",
+      "交易时间"
+    ],
+    "对方户名": [
+      "交易对手名称",
+      "对方单位名称"
+    ],
+    "交易金额": [
+      "发生额",
+      "交易发生额"
+    ],
+    "票据号": [
+      "凭证号码",
+      "业务参考号"
+    ]
   }
 }

@@ -313,3 +313,12 @@ PDF 里为 ArialMT 9.95pt 常规，与 Helvetica 度量兼容），数字后 `&"
 - 回单字段坐标写在 `pdf.positions`：`{"x": 95.79, "y": 77.15, "size": 8.47, "font": "song", "source": "...", "transform": "cny_lower", "max_width": 138.08}`。`font` 取 `song` / `times` / `times_bold`；`transform` 支持 `cny_lower`（CNY 千分位两位小数）、`cny_upper`（人民币大写）、`date_cn`（中文年月日）、`ymd_compact`、`amount_signed`、`rate_percent` 等。`max_width` 超宽时按比例缩字号。
 - 对账单字段写在 `pdf.table.columns`，配置 `rows_per_page`（默认 30）、`first_row_baseline`、`row_pitch`、`fixed_col_x`、`right_edge`、`header_coords` 等；支持长文本两行折行、末页页脚随最后一行整体上移、上页余额与期末余额自动衔接。
 - 首次启动时 `persist_bundled_template` 会把 JSON 和 `pdf.background` 一并复制到 `%LOCALAPPDATA%\ExcelEntryOffline\templates\bundled\<名称>\`，用户改字段对应只改用户目录副本，不污染程序目录。选择界面按 `company`（公司）与 `category`/`kind`（类型）自动生成可展开两层树。
+- **自动分流规则 `routing`（按客户/模板配置，不写死代码）**：写在每个 PDF 回单 JSON 顶层，数组内每项是一条规则：
+  `{"priority": 70, "any": ["网银互联"], "direction": "汇入", "direction_not": "汇出", "field": "combined"}`。
+  - `priority` 数值越大越优先（同优先级再比最长命中关键词长度）；`any` 命中任一关键词即可，`all` 要求全部命中。
+  - `field` 可选 `combined`（默认：业务类型+摘要+渠道/附言）、`btype`（业务类型列）、`summary`（摘要列）、`extra`（渠道/附言列）；`equals_btype` 可精确匹配业务类型名。
+  - `direction` 要求记录方向（`汇入`/`汇出`）等于该值，`direction_not` 要求不等于该值。方向先取记录已确认方向，再按转入/转出金额或带符号交易金额推导。
+  - 兼容简写 `"match_keywords": [...]`（视作 `priority: 50` 的 `any` 规则）。设 `"routing_fallback": true` 的模板可在所有规则未命中时按 `pdf.default_direction` 方向兜底。
+  - `App.config_for` 在客户方案指定某公司（或当前模板带 `company`）时，只在该公司的回单模板里匹配，避免不同银行规则串用。
+- **客户列名别名 `field_aliases`**：顶层字典 `{"标准字段名": ["源表列名A", "源表列名B"]}`，查找顺序为「精确同名 → `field_aliases` → 内置通用别名 `FIELD_ALIASES`」，回单坐标取值、对账单列取值与分流信号读取均支持。
+- **本机备份自包含约定**：`template_backup.backup_templates` 会把每个模板复制为独立文件夹，并把备份副本 JSON 里的 `pdf.background` 统一重写为 `pdf_bg/<文件名>`、`workbook` 重写为底版文件名，因此备份出的「模板库/<公司>/<模板名>/」目录可直接整目录拷走或压缩上传云，不会有跨目录相对路径失效问题。

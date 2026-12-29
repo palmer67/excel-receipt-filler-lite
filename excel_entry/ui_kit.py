@@ -442,6 +442,18 @@ class Button(_Rounded):
         self.coords(self._text_id, width / 2, self._spec["height"] / 2)
         self._paint(self._current, self._spec["fg"])
 
+    def set_kind(self, kind: str):
+        """切换按钮样式（primary / secondary / quiet 等），供工具箱选中态切换使用。"""
+        if kind not in BUTTON_STYLES:
+            return
+        fill, fg, hover_fill, press_fill, border, hover_fg, weight = BUTTON_STYLES[kind]
+        bg = self._spec.get("bg", WINDOW_BG)
+        surface = fill or bg
+        self._font.configure(weight=weight)
+        self._spec.update(fill=surface, fg=fg, hover_fill=hover_fill, press_fill=press_fill,
+                          border=border, hover_fg=hover_fg)
+        self._paint(surface, fg)
+
 
 class Chip(tk.Canvas):
     """Small rounded counter badge bound to a StringVar."""

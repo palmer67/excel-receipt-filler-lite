@@ -7,6 +7,7 @@ import json
 import logging
 from datetime import datetime
 import hashlib
+import os
 import queue
 import shutil
 import threading
@@ -25,6 +26,7 @@ from .batch_manifest import build_batch_manifest
 from .editors import PageEditor, WorkbookEditor
 from .excel_input import inspect_excel, read_excel
 from .pdf_template import bank_route_template_name, export_pdf_statement, is_pdf_statement, is_pdf_template
+from .template_backup import backup_templates, default_backup_root, set_backup_root
 from .recognition import Page, Recognizer, page_record
 from .runtime import (enforce_offline, load_settings, ocr_available, portable_templates_root,
                       save_settings, user_root)
@@ -561,13 +563,15 @@ class App(tk.Tk):
         # 记录级模板指定（record.id -> 模板名）与银行流水自动分流开关
         self.record_templates: dict[str, str] = {}
         self.record_exported_tpl: dict[str, str] = {}
-        self.bank_auto_route = tk.BooleanVar(value=False)
+        self.bank_auto_route = tk.BooleanVar(value=True)
         self.bank_with_statement = tk.BooleanVar(value=True)
+        self.work_mode = "receipt"
         self.dialogs: dict[str, tk.Toplevel] = {}
         self.filename_pattern = load_settings().get("filename_pattern") or DEFAULT_FILENAME_PATTERN
         self._build()
         self.load_stamp_settings()
         self.load_bundled_templates()
+        self.sync_template_backup(quiet=True)
         self.after(100, self._poll)
         self.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -612,11 +616,11 @@ class App(tk.Tk):
         tk.Label(header_inner, text="票单助手", bg=HEADER_BG, fg=TEXT_STRONG,
                  font=(FONT_FAMILY, 12, "bold")).pack(side="left", padx=(0, 18))
         tk.Frame(header_inner, bg=BORDER_SOFT, width=1, height=18).pack(side="left", padx=(0, 14))
-        self.current_page = "batch"
+        self.current_page = "work"
         self.page_labels: dict[str, tk.Label] = {}
         self.page_underlines: dict[str, tk.Frame] = {}
-        # 不提供「图片 / PDF 提取」；页签顺序：明细批量导出、PDF 盖章加图、回单批量导出
-        for key, text in (("batch", "明细批量导出"), ("stamp", "PDF 盖章加图"), ("fill", "回单批量导出")):
+        # 一级入口只保留两个：批量做单（统一工作台）与工具箱（收纳盖章加图等零散工具）
+        for key, text in (("work", "批量做单"), ("tools", "工具箱")):
             holder = tk.Frame(header_inner, bg=HEADER_BG)
             holder.pack(side="left", padx=(0, 24))
             label = tk.Label(holder, text=text, bg=HEADER_BG, fg=MUTED,
@@ -633,14 +637,37 @@ class App(tk.Tk):
         self.progress_button = Button(header_inner, text="存档 / 进度 ▼", command=self.progress_menu,
                                       kind="secondary", bg=HEADER_BG, height=28, font_size=9)
         self.progress_button.pack(side="right")
+        self.work_settings_button = Button(header_inner, text="模板设置 ▾",
+                                          command=lambda: self.template_settings_menu(anchor=self.work_settings_button),
+                                          kind="secondary", bg=HEADER_BG, height=28, font_size=9)
+        self.work_settings_button.pack(side="right", padx=(0, 8))
         tk.Frame(self, bg=BORDER_SOFT, height=1).pack(fill="x")
 
         self.page_host = tk.Frame(self, bg=WINDOW_BG)
         self.page_host.pack(fill="both", expand=True)
         self.convert_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
-        self.stamp_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
-        self.batch_detail_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
-        self.fill_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
+        self.work_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
+        self.tools_tab = tk.Frame(self.page_host, bg=WINDOW_BG)
+        # 子面板直接用最终父容器创建：保证 Tk 父子窗口关系与 pack 容器一致，不会被兄弟面板背景遮挡
+        self.work_body = tk.Frame(self.work_tab, bg=WINDOW_BG)
+        self.work_body.pack(fill="both", expand=True)
+        tools_outer = tk.Frame(self.tools_tab, bg=WINDOW_BG)
+        tools_outer.pack(fill="both", expand=True, padx=12, pady=(12, 10))
+        tools_side = tk.Frame(tools_outer, bg=PANEL_BG, width=176,
+                              highlightthickness=1, highlightbackground=BORDER_SOFT)
+        tools_side.pack(side="left", fill="y")
+        tools_side.pack_propagate(False)
+        tk.Label(tools_side, text="工具箱", bg=PANEL_BG, fg=MUTED, font=(FONT_FAMILY, 9),
+                 anchor="w").pack(fill="x", padx=12, pady=(12, 6))
+        self.tool_stamp_btn = Button(tools_side, text="PDF 盖章加图", command=lambda: self.select_tool("stamp"),
+                                     kind="secondary", bg=PANEL_BG, height=32)
+        self.tool_stamp_btn.pack(fill="x", padx=8)
+        self.tools_content = tk.Frame(tools_outer, bg=WINDOW_BG)
+        self.tools_content.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        self.current_tool = "stamp"
+        self.stamp_tab = tk.Frame(self.tools_content, bg=WINDOW_BG)
+        self.batch_detail_tab = tk.Frame(self.work_body, bg=WINDOW_BG)
+        self.fill_tab = tk.Frame(self.work_body, bg=WINDOW_BG)
         # 「图片 / PDF 提取」底层控件保留（不显示、不可切换），保证旧工作进度的保存/恢复字段不丢。
         import_label = "导入 PDF（本版无图片识别）" if self.ocr else "导入图片 / PDF"
         bar = tk.Frame(self.convert_tab, bg=WINDOW_BG)
@@ -662,19 +689,65 @@ class App(tk.Tk):
                kind="secondary", bg=WINDOW_BG).pack(anchor="w")
         self._build_stamp_tab()
         self._build_batch_detail_tab()
-        # 批次标题：只在有记录时出现，空表交给中间的空状态引导
+
+        # 「批量做单」统一工作台头部：客户方案 + 统一导入入口 + 唯一导出按钮 + 两种业务模式切换
+        work_header = tk.Frame(self.work_tab, bg=WINDOW_BG)
+        work_header.pack(fill="x", padx=16, pady=(10, 2), before=self.work_body)
+        wh_row1 = tk.Frame(work_header, bg=WINDOW_BG)
+        wh_row1.pack(fill="x")
+        tk.Label(wh_row1, text="客户方案", bg=WINDOW_BG, fg=TEXT, font=BODY_FONT).pack(side="left")
+        self.work_company_var = tk.StringVar(value="自动识别")
+        self.work_company_box = Combobox(wh_row1, textvariable=self.work_company_var,
+                                         values=("自动识别",), width=16, state="readonly", bg=WINDOW_BG)
+        self.work_company_box.pack(side="left", padx=(8, 14))
+        self.work_company_box.bind("<<ComboboxSelected>>", self.on_work_company_change)
+        self.work_import_button = Button(wh_row1, text="导入数据 ▾",
+                                        command=lambda: self.work_import_menu(self.work_import_button),
+                                        kind="primary", bg=WINDOW_BG, height=32)
+        self.work_import_button.pack(side="left", padx=(0, 8))
+        self.work_export_button = Button(wh_row1, text="批量导出…", command=self.run_work_export,
+                                        kind="primary", bg=WINDOW_BG, height=32)
+        self.work_export_button.pack(side="left", padx=(0, 8))
+        Button(wh_row1, text="本方信息", command=self.edit_common, kind="secondary",
+               bg=WINDOW_BG, height=32).pack(side="right", padx=(8, 0))
+        Button(wh_row1, text="字段对应", command=self.mapping, kind="secondary",
+               bg=WINDOW_BG, height=32).pack(side="right")
+
+        wh_row2 = tk.Frame(work_header, bg=WINDOW_BG)
+        wh_row2.pack(fill="x", pady=(8, 0))
+        self.work_mode_labels: dict[str, tk.Label] = {}
+        for mode, text in (("receipt", "银行回单 / 流水"), ("detail", "社保缴费明细表")):
+            lbl = tk.Label(wh_row2, text=text, bg=WINDOW_BG, fg=MUTED,
+                           font=(FONT_FAMILY, 10), cursor="hand2")
+            lbl.pack(side="left", padx=(0, 16))
+            lbl.bind("<Button-1>", lambda _event, m=mode: self.set_work_mode(m))
+            self.work_mode_labels[mode] = lbl
+        self._work_mode_sep = tk.Label(wh_row2, text="｜", bg=WINDOW_BG, fg=BORDER, font=(FONT_FAMILY, 10))
+        self._work_mode_sep.pack(side="left", padx=(0, 10))
+        self.receipt_options = tk.Frame(wh_row2, bg=WINDOW_BG)
+        for text, var, cmd in (("按业务类型自动分模板", self.bank_auto_route, self.refresh_records),
+                               ("附带对账单 PDF", self.bank_with_statement, self.update_template_hint)):
+            tk.Checkbutton(self.receipt_options, text=text, variable=var, command=cmd,
+                           bg=WINDOW_BG, activebackground=WINDOW_BG, fg=TEXT, selectcolor=PANEL_BG,
+                           font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 12))
+        Button(self.receipt_options, text="选择模板…", command=self.open_template_picker,
+               kind="quiet", bg=WINDOW_BG, height=24, font_size=9).pack(side="left")
+        self.detail_options = tk.Frame(wh_row2, bg=WINDOW_BG)
+        tk.Label(self.detail_options, text="按文件名 / 险种自动匹配养老、工伤、医保、生育模板，下方可统一指定",
+                 bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left")
+
+        # 批次标题行：保留在回单面板内部（导出按钮统一放在工作台头部）
         self.batch_area = tk.Frame(self.fill_tab, bg=WINDOW_BG)
-        self.batch_name = tk.StringVar(value="回单批量导出")
+        self.batch_name = tk.StringVar(value="银行回单 / 流水")
         tk.Label(self.batch_area, textvariable=self.batch_name, bg=WINDOW_BG, fg=TEXT_STRONG,
-                 font=(FONT_FAMILY, 15, "bold")).pack(side="left")
+                 font=(FONT_FAMILY, 13, "bold")).pack(side="left")
         self.template_picker_button = Button(self.batch_area, text="输出模板…", command=self.open_template_picker,
-                                             kind="secondary", bg=WINDOW_BG, height=30)
+                                             kind="secondary", bg=WINDOW_BG, height=28, font_size=9)
         self.template_picker_button.pack(side="left", padx=(16, 0))
         self.export_button = Button(self.batch_area, text="批量导出…", command=self.export_batch,
                                     kind="secondary", bg=WINDOW_BG, height=30)
-        self.export_button.pack(side="right")
 
-        # 紧凑工具行：整行只有计数与筛选，其余低频入口收进「更多…」
+        # 紧凑工具行：整行只有计数与筛选，低频入口收进「更多…」（分流与对账单开关已放工作台头部）
         self.tools_row = tk.Frame(self.fill_tab, bg=WINDOW_BG)
         self.batch_summary = tk.StringVar(value="0 笔明细 · 0 笔待核对")
         tk.Label(self.tools_row, textvariable=self.batch_summary, bg=WINDOW_BG, fg=MUTED,
@@ -685,11 +758,6 @@ class App(tk.Tk):
         self.filter_button = Button(self.tools_row, text="只看待核对", command=self.toggle_pending_filter,
                                     kind="quiet", bg=WINDOW_BG, height=28)
         self.filter_button.pack(side="right", padx=(0, 10))
-        for text, var, cmd in (("导出时附带对账单", self.bank_with_statement, None),
-                               ("按业务类型分流招行模板", self.bank_auto_route, self.refresh_records)):
-            tk.Checkbutton(self.tools_row, text=text, variable=var, command=cmd,
-                           bg=WINDOW_BG, activebackground=WINDOW_BG, fg=TEXT, selectcolor=PANEL_BG,
-                           font=(FONT_FAMILY, 9)).pack(side="right", padx=(0, 8))
         self.pending_only = False
 
         # 全宽明细：不加卡片边框，靠表头分隔线区分
@@ -702,17 +770,16 @@ class App(tk.Tk):
         self.table.pack(fill="both", expand=True)
         # 空状态浮在页面上，不套白面板：一整块空白板会让中间那组引导显得悬空
         self.empty_state = tk.Frame(self.fill_tab, bg=WINDOW_BG)
-        tk.Label(self.empty_state, text="回单批量导出", bg=WINDOW_BG, fg=TEXT_STRONG,
+        tk.Label(self.empty_state, text="批量做单", bg=WINDOW_BG, fg=TEXT_STRONG,
                  font=(FONT_FAMILY, 15, "bold")).pack(pady=(0, 6))
-        tk.Label(self.empty_state, text="导入客户发来的明细 / 流水 Excel，核对字段后批量生成回单。",
+        tk.Label(self.empty_state, text="导入银行流水 / 回单 Excel，按客户方案自动分模板批量生成；也可切换上方「社保缴费明细表」。",
                  bg=WINDOW_BG, fg=MUTED, font=BODY_FONT).pack(pady=(0, 16))
         start_row = tk.Frame(self.empty_state, bg=WINDOW_BG)
         start_row.pack()
-        Button(start_row, text="导入客户 Excel", command=self.import_excel, kind="primary",
-               bg=WINDOW_BG).pack(side="left")
-        bank_btn = Button(start_row, text="批量导入流水 Excel ▾",
-                          command=lambda: self.bank_import_menu(bank_btn), kind="secondary", bg=WINDOW_BG)
-        bank_btn.pack(side="left", padx=(8, 0))
+        empty_imp_btn = Button(start_row, text="导入数据 ▾",
+                               command=lambda: self.work_import_menu(empty_imp_btn), kind="primary",
+                               bg=WINDOW_BG)
+        empty_imp_btn.pack(side="left")
         Button(start_row, text="打开已有进度", command=self.open_session, kind="secondary",
                bg=WINDOW_BG).pack(side="left", padx=(8, 0))
         tk.Label(self.empty_state, text="支持 .xlsx / .xlsm 文件，不要求固定格式；列名对不上时会引导手动对应。也可打开上次保存的进度继续。",
@@ -753,7 +820,7 @@ class App(tk.Tk):
         self.template_hint = tk.StringVar(value="")
         tk.Label(footer_inner, textvariable=self.template_hint, bg=FOOTER_BG, fg=WEAK,
                  font=(FONT_FAMILY, 9)).pack(side="right")
-        self.switch_page("batch")
+        self.switch_page("work")
 
     # 叠图行各列 (列号, minsize, weight)，表头与每一行共用同一套列宽约束保证上下对齐
     _STAMP_GRID_SPECS = (
@@ -2442,36 +2509,193 @@ class App(tk.Tk):
         self.page_labels[key].configure(fg=ACCENT if entering else MUTED)
 
     def switch_page(self, key):
-        """切换可见页签：明细批量导出 / PDF 盖章加图 / 回单批量导出（不再提供图片/PDF提取页）。"""
-        if key == "convert" or key not in ("batch", "stamp", "fill"):
-            key = "batch"
-        self.current_page = key
+        """切换一级页：批量做单（work）或工具箱（tools）。
+
+        兼容旧键：fill → 批量做单(银行回单/流水)；batch → 批量做单(社保缴费明细)；stamp → 工具箱。
+        """
+        mode = getattr(self, "work_mode", "receipt")
+        if key == "fill":
+            page, mode = "work", "receipt"
+        elif key == "batch":
+            page, mode = "work", "detail"
+        elif key in ("work", "convert"):
+            page = "work"
+        elif key in ("tools", "stamp"):
+            page = "tools"
+        else:
+            page = "work"
+
+        self.current_page = page
         for name, label in self.page_labels.items():
-            active = name == key
+            active = name == page
             label.configure(fg=ACCENT if active else MUTED,
                             font=(FONT_FAMILY, 10, "bold" if active else "normal"))
             self.page_underlines[name].configure(bg=ACCENT if active else HEADER_BG)
         self.convert_tab.pack_forget()
-        for name, frame in (("fill", self.fill_tab), ("stamp", self.stamp_tab),
-                            ("batch", self.batch_detail_tab)):
-            if name == key:
-                frame.pack(fill="both", expand=True, padx=16, pady=(12, 10))
+        for name, frame in (("work", self.work_tab), ("tools", self.tools_tab)):
+            if name == page:
+                frame.pack(fill="both", expand=True)
             else:
                 frame.pack_forget()
-        # 「存档 / 进度」只服务于回单批次，非回单页隐藏以免误导
-        if hasattr(self, "progress_button"):
-            if key == "fill":
-                if not self.progress_button.winfo_manager():
-                    self.progress_button.pack(side="right")
-            else:
-                self.progress_button.pack_forget()
-        # 切页重置底部状态提示，避免把上一页的操作结果带到当前页
+
+        if page == "work":
+            self.set_work_mode(mode)
+            if not self.progress_button.winfo_manager():
+                self.progress_button.pack(side="right")
+            if not self.work_settings_button.winfo_manager():
+                self.work_settings_button.pack(side="right", before=self.progress_button, padx=(0, 8))
+        else:
+            self.progress_button.pack_forget()
+            self.work_settings_button.pack_forget()
+            self.select_tool(getattr(self, "current_tool", "stamp"))
+
         if not getattr(self, "busy", False) and hasattr(self, "status"):
-            self.status.set({
-                "batch": "明细批量导出：先选源文件夹自动扫描校验，全部通过后再导出。",
-                "stamp": "PDF 盖章加图：选择 PDF 来源和险种，右侧预览确认位置后开始盖章加图。",
-                "fill": "回单批量导出：支持单个/多选/文件夹导入流水 Excel，可按业务类型分流招行模板并附带对账单。",
-            }[key])
+            if page == "tools":
+                self.status.set("工具箱：PDF 盖章加图等辅助工具集中在这里，日常批量做单请切回「批量做单」。")
+            elif self.work_mode == "detail":
+                self.status.set("批量做单 · 社保缴费明细表：选源文件夹自动扫描校验，全部通过后一键批量导出。")
+            else:
+                self.status.set("批量做单 · 银行回单/流水：统一导入数据，按客户方案自动分模板，可同时附带对账单 PDF。")
+
+    def set_work_mode(self, mode: str):
+        """切换「批量做单」内的业务模式：receipt（银行回单/流水）或 detail（社保缴费明细表）。"""
+        mode = "detail" if mode == "detail" else "receipt"
+        self.work_mode = mode
+        if not hasattr(self, "work_body"):
+            return
+        for m, lbl in self.work_mode_labels.items():
+            active = m == mode
+            lbl.configure(fg=ACCENT if active else MUTED,
+                          font=(FONT_FAMILY, 10, "bold" if active else "normal"))
+        self.receipt_options.pack_forget()
+        self.detail_options.pack_forget()
+        opts = self.receipt_options if mode == "receipt" else self.detail_options
+        self._work_mode_sep.pack_forget()
+        self._work_mode_sep.pack(side="left", padx=(0, 10))
+        opts.pack(side="left")
+
+        self.fill_tab.pack_forget()
+        self.batch_detail_tab.pack_forget()
+        if mode == "detail":
+            self.batch_detail_tab.pack(fill="both", expand=True, padx=16, pady=(8, 10))
+        else:
+            self.fill_tab.pack(fill="both", expand=True)
+        if not getattr(self, "busy", False) and getattr(self, "current_page", "work") == "work" and hasattr(self, "status"):
+            self.status.set("批量做单 · 社保缴费明细表：先选源文件夹自动扫描校验，全部通过后再导出。"
+                            if mode == "detail" else
+                            "批量做单 · 银行回单/流水：支持单个/多选/文件夹导入 Excel，按客户方案分流模板并可附带对账单。")
+
+    def select_tool(self, tool_key: str):
+        """工具箱内选择要使用的工具（当前内置 PDF 盖章加图，后续新增工具在此扩展）。"""
+        self.current_tool = tool_key or "stamp"
+        self.stamp_tab.pack_forget()
+        if self.current_tool == "stamp":
+            self.stamp_tab.pack(fill="both", expand=True, padx=8, pady=6)
+        self.tool_stamp_btn.set_kind("primary" if self.current_tool == "stamp" else "secondary")
+
+    def work_import_menu(self, anchor=None):
+        """工作台统一导入入口：一个按钮收纳所有数据来源方式。"""
+        anchor = anchor or self.work_import_button
+        MenuPopup.toggle(anchor, [
+            menu_group("银行流水 / 回单（进入记录列表）"),
+            menu_item("多选 Excel 文件批量导入…",
+                      lambda: (self.set_work_mode("receipt"), self.import_bank_excel_batch("files"))),
+            menu_item("选择流水文件夹批量导入…",
+                      lambda: (self.set_work_mode("receipt"), self.import_bank_excel_batch("folder"))),
+            menu_item("导入单个客户 Excel…",
+                      lambda: (self.set_work_mode("receipt"), self.import_excel())),
+            menu_sep(),
+            menu_group("社保缴费明细（按文件出明细表）"),
+            menu_item("选择社保明细源文件夹扫描校验…", self._import_social_detail_folder),
+            menu_sep(),
+            menu_item("打开已有工作进度…", self.open_session),
+        ], align="left", min_width=260)
+
+    def _import_social_detail_folder(self):
+        self.set_work_mode("detail")
+        self.choose_batch_input_dir()
+
+    def run_work_export(self):
+        if getattr(self, "work_mode", "receipt") == "detail":
+            self.run_batch_export()
+        else:
+            self.export_batch()
+
+    def _refresh_work_company_values(self):
+        if not hasattr(self, "work_company_box"):
+            return
+        companies = sorted({template_company(cfg) for cfg, _p in self.templates if isinstance(cfg, dict)},
+                           key=lambda name: (_COMPANY_SORT_ORDER.get(name, 99), name))
+        values = ["自动识别"] + companies
+        self.work_company_box["values"] = values
+        if self.work_company_var.get() not in values:
+            self.work_company_var.set("自动识别")
+
+    def on_work_company_change(self, _event=None):
+        val = self.work_company_var.get()
+        if val == "社保缴费":
+            self.set_work_mode("detail")
+        elif val and val != "自动识别":
+            self.set_work_mode("receipt")
+            self.bank_auto_route.set(True)
+            cur_idx = self.current_template()
+            cur_company = self.templates[cur_idx][0].get("company") if cur_idx is not None else None
+            if cur_company != val:
+                pick = next((i for i, (cfg, _p) in enumerate(self.templates)
+                             if template_company(cfg) == val and cfg.get("kind") == "receipt"), None)
+                if pick is not None:
+                    self.template_index = pick
+                    self.refresh_records()
+        self.update_template_hint()
+
+    # ------------------------------------------------------------------
+    # 本机模板备份（供定期上传云）
+    # ------------------------------------------------------------------
+    def sync_template_backup(self, quiet: bool = True):
+        try:
+            items = []
+            for i, (cfg, _asset) in enumerate(self.templates):
+                jp = (self.template_paths[i] if i < len(self.template_paths)
+                      else Path(f"{cfg.get('name', 'template')}.json"))
+                items.append((cfg, jp))
+            return backup_templates(items)
+        except Exception as exc:
+            if not quiet:
+                show_warning("模板备份失败", str(exc), parent=self)
+            elif hasattr(self, "status"):
+                self.status.set(f"模板已加载，但同步到本机备份目录失败：{exc}")
+            return None
+
+    def backup_templates_now(self):
+        summary = self.sync_template_backup(quiet=False)
+        if summary:
+            self.status.set(f"已备份 {summary['count']} 个模板到本机目录：{summary['backup_dir']}")
+            show_info(
+                "模板已备份到本机",
+                f"已把 {summary['count']} 个模板（含映射、分流规则和底图/底版）备份到：\n{summary['backup_dir']}\n\n"
+                f"分组统计：{summary['company_counts']}\n\n后期定期把该文件夹压缩上传到云即可。",
+                parent=self)
+
+    def open_template_backup_folder(self):
+        summary = self.sync_template_backup(quiet=True)
+        folder = Path(summary["backup_dir"]) if summary else default_backup_root()
+        folder.mkdir(parents=True, exist_ok=True)
+        if hasattr(os, "startfile"):
+            os.startfile(str(folder))
+
+    def change_template_backup_folder(self):
+        current = str(default_backup_root())
+        chosen = filedialog.askdirectory(parent=self, title="选择本机模板备份专用目录",
+                                         initialdir=current if Path(current).is_dir() else None)
+        if not chosen:
+            return
+        try:
+            set_backup_root(chosen)
+            summary = self.sync_template_backup(quiet=False)
+            if summary:
+                self.status.set(f"模板备份位置已更新：{summary['backup_dir']}")
+        except Exception as exc:
+            show_warning("设置备份位置失败", str(exc), parent=self)
 
     @staticmethod
     def _page_header(parent, title, subtitle, help_text):
@@ -2556,8 +2780,8 @@ class App(tk.Tk):
             menu_item("重试 PDF 失败项", lambda: self.export_pdf_batch(True), enabled=bool(self.records)),
         ], align="right")
 
-    def template_settings_menu(self):
-        """模板选择与模板维护放在一处；模板较多时统一走「按公司/类型展开」选择窗，避免菜单超长。"""
+    def template_settings_menu(self, anchor=None):
+        """模板选择、维护与本机备份放在一处；模板较多时走「按公司/类型展开」选择窗，避免菜单超长。"""
         current_name = (self.templates[self.template_index][0]["name"]
                         if 0 <= self.template_index < len(self.templates) else "未选择")
         cur_cfg = self.templates[self.template_index][0] if 0 <= self.template_index < len(self.templates) else {}
@@ -2577,8 +2801,14 @@ class App(tk.Tk):
             menu_item("编辑当前模板布局…", self.edit_template),
             menu_item("删除当前模板…", self.delete_template),
             menu_item("导出文件名…", self.edit_filename),
+            menu_sep(),
+            menu_group("模板本机备份（供定期上传云）"),
+            menu_item(f"立即备份全部模板到本机（{len(self.templates)} 个）", self.backup_templates_now),
+            menu_item("打开本机模板备份文件夹", self.open_template_backup_folder),
+            menu_item("更改模板备份位置…", self.change_template_backup_folder),
         ]
-        MenuPopup.toggle(self.more_button, items, align="right")
+        target_anchor = anchor or (self.more_button if self.more_button.winfo_manager() else self.work_settings_button)
+        MenuPopup.toggle(target_anchor, items, align="right", min_width=280)
 
     def open_template_picker(self):
         """按「公司 / 类型」可展开树选择输出模板，支持关键字筛选、默认全部展开。"""
@@ -3287,6 +3517,7 @@ class App(tk.Tk):
                 return
             dialog.destroy()
             def complete(records):
+                self.set_work_mode("receipt")
                 self.records.extend(records)
                 self.imported.add(key)
                 if records and template_key:
@@ -3410,6 +3641,8 @@ class App(tk.Tk):
             # 加载后直接切到新模板，避免用户以为没加载成功而导出成旧模板
             self.template_index = self.template_paths.index(loaded[-1])
             self.refresh_records()
+        if loaded:
+            self.sync_template_backup(quiet=True)
 
     def _persist_template(self, path: Path) -> Path:
         """把外部模板（json + 工作簿）复制进用户模板目录并载入，保证重启后仍在。"""
@@ -3588,12 +3821,14 @@ class App(tk.Tk):
             self.template_index = -1
         self.refresh_empty_template_selector()
         self.refresh_batch_template_choices()
+        self._refresh_work_company_values()
         self.refresh_records()
 
     def reload_templates(self):
         for path in list(self.template_paths):
             self._load_template(path)
         self.refresh_templates()
+        self.sync_template_backup(quiet=True)
 
     def current_template(self):
         index = self.template_index
@@ -3851,6 +4086,7 @@ class App(tk.Tk):
                     if pdf_idx is not None:
                         self.template_index = pdf_idx
                         self.refresh_empty_template_selector()
+            self.set_work_mode("receipt")
             self.refresh_records()
             summary_lines = [
                 f"成功导入 {len(stats)} 个文件、共 {len(all_recs)} 条流水，合计批次现有 {len(self.records)} 条。",
@@ -4155,10 +4391,22 @@ class App(tk.Tk):
             for cfg, path in self.templates:
                 if cfg.get("name") == manual_name:
                     return cfg, path
-        # 2) 开启「按业务类型分流招行模板」时，仅对有把握的 PDF 回单做自动匹配
+        # 2) 开启「按业务类型自动分模板」时，仅对有把握的 PDF 回单按客户方案匹配（限定同公司防串用）
         auto_var = getattr(self, "bank_auto_route", None)
         if auto_var is not None and auto_var.get():
-            routed_name = bank_route_template_name(record, [t[0] for t in self.templates])
+            company = ""
+            wc_var = getattr(self, "work_company_var", None)
+            if wc_var is not None:
+                wcv = wc_var.get()
+                if wcv and wcv not in ("自动识别", "社保缴费"):
+                    company = wcv
+            if not company:
+                cur_idx = self.current_template()
+                if cur_idx is not None:
+                    cur_cfg = self.templates[cur_idx][0]
+                    if is_pdf_template(cur_cfg) and cur_cfg.get("company"):
+                        company = cur_cfg["company"]
+            routed_name = bank_route_template_name(record, [t[0] for t in self.templates], company=company)
             if routed_name:
                 for cfg, path in self.templates:
                     if cfg.get("name") == routed_name:
@@ -4200,7 +4448,7 @@ class App(tk.Tk):
         config = self.templates[index][0]
         if is_pdf_template(config):
             if self.bank_auto_route.get():
-                self.template_hint.set(f"输出模板：按业务类型自动分流（默认 {config['name']}）")
+                self.template_hint.set(f"输出模板：按业务类型自动分流（未匹配时兜底：{config['name']}）")
             else:
                 self.template_hint.set(f"输出模板：{config['name']}（{template_category(config)}）")
         elif config.get("kind") != "receipt":
@@ -4291,12 +4539,12 @@ class App(tk.Tk):
             self.empty_state.place(relx=0.5, rely=0.44, anchor="center")
             return
         self.empty_state.place_forget()
-        if not self.batch_area.winfo_manager():
-            self.batch_area.pack(fill="x", padx=16, pady=(16, 10))
-        if not self.tools_row.winfo_manager():
-            self.tools_row.pack(fill="x", padx=16, pady=(0, 10))
         if not self.card.winfo_manager():
             self.card.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        if not self.batch_area.winfo_manager():
+            self.batch_area.pack(fill="x", padx=16, pady=(6, 8), before=self.card)
+        if not self.tools_row.winfo_manager():
+            self.tools_row.pack(fill="x", padx=16, pady=(0, 8), before=self.card)
         self.table.set_empty(False)
 
     def selected_records(self):
@@ -5165,5 +5413,8 @@ class App(tk.Tk):
 
 
 def main():
+    from .single_instance import acquire_single_instance
+    if not acquire_single_instance():
+        return
     enforce_offline()
     App().mainloop()

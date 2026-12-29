@@ -115,6 +115,22 @@ def _insert_times(page, x, y, text, size, color=(0, 0, 0)):
                      fontsize=round(size, 3), color=color)
 
 
+ROUTING_BY_NAME = {
+    "招行-活期结息": ([{"priority": 90, "any": ["结息", "利息"]}], False),
+    "招行-实时代付收款": ([{"priority": 80, "any": ["实时代付", "代付"]}], False),
+    "招行-网银互联汇入": ([{"priority": 70, "any": ["网银互联"]},
+                          {"priority": 65, "any": ["互联"], "direction": "汇入"}], False),
+    "招行-汇入汇款": ([{"priority": 50, "any": ["汇入", "来账"], "direction_not": "汇出"},
+                       {"priority": 45, "any": ["收款"], "field": "btype", "direction_not": "汇出"}], True),
+    "招行-支付出账": ([{"priority": 40, "any": ["支付", "转账出", "汇出", "付款", "手续费", "扣款"],
+                        "direction_not": "汇入"}], True),
+}
+
+
+def _routing_for_name(name):
+    return ROUTING_BY_NAME.get(name, ([], False))
+
+
 def build_receipt(src_pdf: Path, out_bg: Path, name: str, default_direction: str):
     src = fitz.open(src_pdf)
     page = src[0]
@@ -292,6 +308,7 @@ def build_receipt(src_pdf: Path, out_bg: Path, name: str, default_direction: str
         "金额": "金额",
         "时间戳": "时间戳",
     }
+    routing_rules, routing_fallback = _routing_for_name(name)
     cfg = {
         "name": name,
         "kind": "receipt",
@@ -305,6 +322,14 @@ def build_receipt(src_pdf: Path, out_bg: Path, name: str, default_direction: str
         "mappings": mappings,
         "mappings_confirmed": True,
         "transforms": {},
+        "field_aliases": {
+            "交易日期": ["记账日期", "交易时间"],
+            "对方户名": ["交易对手名称", "对方单位名称"],
+            "交易金额": ["发生额", "交易发生额"],
+            "票据号": ["凭证号码", "业务参考号"],
+        },
+        "routing": routing_rules,
+        "routing_fallback": routing_fallback,
         "pdf": {
             "background": f"pdf_bg/{out_bg.name}",
             "page_width": 595,
@@ -412,6 +437,14 @@ def build_statement(src_pdf: Path, out_bg: Path, name: str):
         },
         "mappings_confirmed": True,
         "transforms": {},
+        "field_aliases": {
+            "交易日期": ["记账日期", "交易时间"],
+            "对方户名": ["交易对手名称", "对方单位名称"],
+            "交易金额": ["发生额", "交易发生额"],
+            "票据号": ["凭证号码", "业务参考号"],
+        },
+        "routing": routing_rules,
+        "routing_fallback": routing_fallback,
         "pdf": {
             "background": f"pdf_bg/{out_bg.name}",
             "page_width": 595,

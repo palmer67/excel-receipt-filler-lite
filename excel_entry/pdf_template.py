@@ -269,22 +269,26 @@ FIELD_ALIASES = {
 }
 
 
-def _lookup_with_aliases(record, target: str) -> str:
+def _lookup_with_aliases(record, target: str, aliases: dict | None = None) -> str:
+    """按「精确同名 → 客户方案自定义别名 field_aliases → 内置通用别名」顺序查找源列值。"""
     if not hasattr(record, "text"):
         return ""
-    # 先精确同名
     val = record.text(target)
     if str(val or "").strip():
         return str(val)
-    for alias in FIELD_ALIASES.get(target, ()):
-        if alias in record.fields:
+    extra = []
+    if isinstance(aliases, dict):
+        raw_extra = aliases.get(target) or ()
+        extra = [raw_extra] if isinstance(raw_extra, str) else list(raw_extra)
+    for alias in (*extra, *FIELD_ALIASES.get(target, ())):
+        if alias and alias in record.fields:
             av = record.text(alias)
             if str(av or "").strip():
                 return str(av)
     return ""
 
 
-def _resolve_source(source: str, values: dict, common: dict, record=None) -> str:
+def _resolve_source(source: str, values: dict, common: dict, record=None, aliases: dict | None = None) -> str:
     if not source:
         return ""
     if source.startswith("公共:"):
@@ -294,7 +298,7 @@ def _resolve_source(source: str, values: dict, common: dict, record=None) -> str
     if source in values and values[source] is not None and str(values[source]).strip() != "":
         return str(values[source]) if not isinstance(values[source], Decimal) else str(values[source])
     if record is not None:
-        return _lookup_with_aliases(record, source)
+        return _lookup_with_aliases(record, source, aliases)
     return ""
 
 
@@ -351,17 +355,18 @@ def _open_bg(bg_path: Path) -> fitz.Document:
     return fitz.open(stream=_bg_bytes(bg_path), filetype="pdf")
 
 
-def receipt_position_value(field: str, spec: dict, values: dict, record, common: dict, defaults: dict) -> str:
+def receipt_position_value(field: str, spec: dict, values: dict, record, common: dict, defaults: dict,
+                           aliases: dict | None = None) -> str:
     source = spec.get("source")
     raw = ""
     if source:
-        raw = _resolve_source(str(source), values, common, record)
+        raw = _resolve_source(str(source), values, common, record, aliases)
     elif field in values and values[field] not in (None, ""):
         raw = str(values[field])
     if str(raw).strip() == "" and field in defaults:
         raw = defaults[field]
     if str(raw).strip() == "":
-        raw = _lookup_with_aliases(record, field)
+        raw = _lookup_with_aliases(record, field, aliases)
     transform = spec.get("transform") or ""
     if field == "打印时间" and not str(raw).strip() and spec.get("auto_now", True):
         return datetime.now().strftime("%Y/%m/%d %H:%M:%S")
@@ -370,20 +375,10 @@ def receipt_position_value(field: str, spec: dict, values: dict, record, common:
     return format_pdf_value(raw, transform)
 
 
-def bank_route_template_name(record, template_configs) -> str:
-    """按业务类型 / 摘要 / 方向推荐匹配的 PDF 回单模板名；无匹配返回 ""（保持原模板不变）。
-
-    只会在 engine=pdf 且 kind=receipt 的模板中选择，不会改动 Excel 模板或其他银行模板的路由。
-    模板 JSON 可配 `match_keywords`（关键词列表）自定义识别规则，未配置时走内置招行常见业务类型规则。
-    """
-    pdf_receipts = [c for c in (template_configs or [])
-                    if is_pdf_template(c) and c.get("kind") == "receipt"]
-    if not pdf_receipts:
-        return ""
-
+def _bank_record_signals(record, aliases: dict | None = None) -> dict:
     def _first(keys):
         for k in keys:
-            v = _lookup_with_aliases(record, k)
+            v = _lookup_with_aliases(record, k, aliases)
             if str(v or "").strip():
                 return str(v).strip()
         return ""
@@ -393,63 +388,114 @@ def bank_route_template_name(record, template_configs) -> str:
     extra = _first(("交易渠道", "渠道", "附言", "备注"))
     combined = f"{btype} {summary} {extra}".strip()
 
-    # 金额方向：优先显式确认方向，其次转入/转出列，最后带符号发生额
     direction = record.direction if getattr(record, "direction", "") in ("汇入", "汇出") else ""
     if not direction:
-        inc = _to_decimal_or_none(_lookup_with_aliases(record, "转入金额"))
-        out = _to_decimal_or_none(_lookup_with_aliases(record, "转出金额"))
+        inc = _to_decimal_or_none(_lookup_with_aliases(record, "转入金额", aliases))
+        out = _to_decimal_or_none(_lookup_with_aliases(record, "转出金额", aliases))
         if inc is not None and inc > 0 and (out is None or out == 0):
             direction = "汇入"
         elif out is not None and out > 0 and (inc is None or inc == 0):
             direction = "汇出"
         else:
-            signed = _to_decimal_or_none(_lookup_with_aliases(record, "交易金额"))
+            signed = _to_decimal_or_none(_lookup_with_aliases(record, "交易金额", aliases))
             if signed is not None and signed != 0:
                 direction = "汇入" if signed > 0 else "汇出"
+    return {"btype": btype, "summary": summary, "extra": extra,
+            "combined": combined, "direction": direction}
 
-    def _by_keyword(keywords) -> str:
-        for kw in keywords:
-            for c in pdf_receipts:
-                if kw in (c.get("name") or ""):
-                    return c["name"]
+
+def _normalize_route_rules(config: dict) -> list[dict]:
+    """把模板的 routing（dict 或 list）与简写 match_keywords 统一转成规则列表。"""
+    raw = config.get("routing")
+    rules = []
+    if isinstance(raw, list):
+        rules = [dict(r) for r in raw if isinstance(r, dict) and r.get("enabled", True)]
+    elif isinstance(raw, dict):
+        if raw.get("enabled", True):
+            if isinstance(raw.get("rules"), list):
+                rules = [dict(r) for r in raw["rules"] if isinstance(r, dict) and r.get("enabled", True)]
+            else:
+                rules = [dict(raw)]
+    elif config.get("match_keywords"):
+        rules = [{"priority": 50, "any": list(config["match_keywords"])}]
+    for r in rules:
+        r.setdefault("priority", 50)
+    return rules
+
+
+def _rule_matches(rule: dict, signals: dict) -> bool:
+    field_name = str(rule.get("field") or "")
+    haystack = signals[field_name] if field_name in ("btype", "summary", "extra") else signals["combined"]
+    if rule.get("any"):
+        kws = rule["any"] if isinstance(rule["any"], list) else [rule["any"]]
+        if not any(str(k) in haystack for k in kws if str(k)):
+            return False
+    if rule.get("all"):
+        kws = rule["all"] if isinstance(rule["all"], list) else [rule["all"]]
+        if not all(str(k) in haystack for k in kws if str(k)):
+            return False
+    if rule.get("direction") and signals["direction"] != rule["direction"]:
+        return False
+    if rule.get("direction_not") and signals["direction"] == rule["direction_not"]:
+        return False
+    if rule.get("equals_btype"):
+        eb = rule["equals_btype"]
+        values = eb if isinstance(eb, list) else [eb]
+        if signals["btype"] not in values:
+            return False
+    return True
+
+
+def bank_route_template_name(record, template_configs, company: str = "") -> str:
+    """按模板 JSON 中的 `routing` 规则把一条流水路由到对应回单模板；无把握匹配返回 ""。
+
+    规则完全由配置驱动，代码不写死任何银行/业务关键字：
+      "routing": [{"priority": 90, "any": ["结息", "利息"], "field": "combined(默认)|btype|summary",
+                    "direction": "汇入(可选)", "direction_not": "汇出(可选)"}]
+    兼容简写 `"match_keywords": [...]`；设 `"routing_fallback": true` 的模板可在规则未命中时按
+    `pdf.default_direction`（或 `routing.fallback_direction`）做方向兜底。`company` 限定只匹配同一公司模板。
+    """
+    pdf_receipts = [c for c in (template_configs or [])
+                    if is_pdf_template(c) and c.get("kind") == "receipt"]
+    if company:
+        pdf_receipts = [c for c in pdf_receipts if (c.get("company") or "") == company]
+    if not pdf_receipts:
         return ""
 
-    # 1) 模板自定义 match_keywords 优先
-    custom_ranked = sorted(
-        (c for c in pdf_receipts if c.get("match_keywords")),
-        key=lambda c: max((len(str(k)) for k in c.get("match_keywords", [])), default=0), reverse=True)
-    for c in custom_ranked:
-        for kw in c.get("match_keywords", []):
-            if kw and str(kw) in combined:
-                return c["name"]
-
-    # 2) 内置常见业务类型规则（由具体到宽泛）
-    if any(k in combined for k in ("结息", "利息")):
-        name = _by_keyword(("活期结息", "结息"))
-        if name:
-            return name
-    if any(k in combined for k in ("实时代付", "代付")):
-        name = _by_keyword(("实时代付", "代付"))
-        if name:
-            return name
-    if "网银互联" in combined or "网银互联" in btype or ("互联" in combined and direction == "汇入"):
-        name = _by_keyword(("网银互联",))
-        if name:
-            return name
-    if ("汇入" in combined or "来账" in combined or "收款" in btype or direction == "汇入") and direction != "汇出":
-        name = _by_keyword(("汇入汇款", "汇入"))
-        if name:
-            return name
-    if (any(k in combined for k in ("支付", "转账出", "汇出", "付款", "费用", "手续费", "扣款")) or direction == "汇出") \
-            and direction != "汇入":
-        name = _by_keyword(("支付出账", "支付"))
-        if name:
-            return name
-
-    # 3) 方向兜底到 PDF 回单的 default_direction 匹配模板
+    merged_aliases: dict = {}
     for c in pdf_receipts:
-        if direction and c.get("default_direction") == direction:
-            return c["name"]
+        for key, val in (c.get("field_aliases") or {}).items():
+            bucket = merged_aliases.setdefault(key, [])
+            for item in ([val] if isinstance(val, str) else list(val or [])):
+                if item not in bucket:
+                    bucket.append(item)
+    signals = _bank_record_signals(record, merged_aliases)
+
+    scored: list[tuple[int, int, int, dict]] = []
+    for order, c in enumerate(pdf_receipts):
+        rules = _normalize_route_rules(c)
+        best = None
+        for r in rules:
+            if _rule_matches(r, signals):
+                kws = r.get("any") or r.get("all") or [""]
+                max_kw = max((len(str(k)) for k in (kws if isinstance(kws, list) else [kws])), default=0)
+                prio = int(r.get("priority", 50))
+                # 先比 priority，再比最长命中关键词长度，最后按配置顺序
+                cand = (prio, max_kw, -order, c)
+                if best is None or cand[:3] > best[:3]:
+                    best = cand
+        if best is not None:
+            scored.append(best)
+    if scored:
+        scored.sort(key=lambda item: item[:3], reverse=True)
+        return scored[0][3]["name"]
+
+    # 方向兜底：仅对显式声明 routing_fallback=true 的模板生效
+    direction = signals["direction"]
+    if direction:
+        for c in pdf_receipts:
+            if c.get("routing_fallback") and c.get("pdf", {}).get("default_direction") == direction:
+                return c["name"]
     return ""
 
 
@@ -461,6 +507,7 @@ def validate_pdf_record(record, config, common):
     common = common or {}
     pdf_cfg = config.get("pdf") or {}
     defaults = pdf_cfg.get("defaults") or {}
+    aliases = config.get("field_aliases") or {}
 
     for target, source in mappings.items():
         if not source or source.startswith(("公共:", "固定:")):
@@ -483,7 +530,7 @@ def validate_pdf_record(record, config, common):
                 from .domain import mapped_values as _mv
                 raw = _mv(record, {key: src}, common).get(key, "")
             if str(raw).strip() == "":
-                raw = _lookup_with_aliases(record, key)
+                raw = _lookup_with_aliases(record, key, aliases)
             values[key] = raw
         amount = _statement_row_amount(values)
         direction = ""
@@ -525,7 +572,7 @@ def validate_pdf_record(record, config, common):
         amount = _safe_money(values.get("金额"))
         if amount is None:
             # 兜底源列中的金额字段（如 交易金额/发生额）
-            fallback_amt = _lookup_with_aliases(record, "交易金额")
+            fallback_amt = _lookup_with_aliases(record, "交易金额", aliases)
             d_amt = _to_decimal_or_none(fallback_amt)
             if d_amt is not None:
                 amount = abs(d_amt)
@@ -550,7 +597,7 @@ def validate_pdf_record(record, config, common):
         # 本方/对方缺失时回退读源 Excel 同名列（如 收款人户名 / 收款人）
         for suffix in ("户名", "账号", "开户行"):
             if not values[f"{side}{suffix}"]:
-                fallback_val = _lookup_with_aliases(record, f"{side}{suffix}") or (
+                fallback_val = _lookup_with_aliases(record, f"{side}{suffix}", aliases) or (
                     record.text(f"{side}") if hasattr(record, "text") and f"{side}" in record.fields else "")
                 values[f"{side}{suffix}"] = fallback_val
 
@@ -558,7 +605,7 @@ def validate_pdf_record(record, config, common):
         # 字段对应弹窗中显式配置的 mappings[field] 优先于 positions 里的默认 source
         msrc = mappings.get(field, "")
         eff_spec = {**spec, "source": msrc} if msrc else spec
-        text = receipt_position_value(field, eff_spec, values, record, common, defaults)
+        text = receipt_position_value(field, eff_spec, values, record, common, defaults, aliases)
         values[field] = text
     for field in config.get("required", []):
         if values.get(field) in (None, ""):
@@ -714,7 +761,7 @@ def build_statement_pages_data(records, config: dict, common: dict) -> tuple[lis
             key = col["key"]
             raw = str(mapped.get(key, "") or "") if key in mappings else ""
             if not raw.strip():
-                raw = _lookup_with_aliases(r, key)
+                raw = _lookup_with_aliases(r, key, config.get("field_aliases"))
             row_vals[key] = raw
         for extra_key in ("转入金额", "转出金额"):
             if extra_key in mappings:

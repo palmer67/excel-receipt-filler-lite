@@ -9,7 +9,9 @@ import pytest
 @pytest.fixture(autouse=True)
 def isolate_user_data_dir(tmp_path_factory, monkeypatch):
     fake_local_appdata = tmp_path_factory.mktemp("isolated_local_appdata")
+    fake_template_backup = tmp_path_factory.mktemp("isolated_template_backup")
     monkeypatch.setenv("LOCALAPPDATA", str(fake_local_appdata))
+    monkeypatch.setenv("EXCEL_ENTRY_TEMPLATE_BACKUP_DIR", str(fake_template_backup))
     from excel_entry import runtime
 
     real_root = os.path.normcase(str(runtime.user_root()))
