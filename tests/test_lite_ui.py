@@ -28,7 +28,26 @@ def test_lite_ui_navigation_and_coordinate_input():
         assert app.current_page == "batch"
         assert app.batch_template_box.get() == app.batch_template_choice.get() != ""
         app.switch_page("stamp")
-        assert app.stamp_preset_box.get() == "养老缴费明细"
+        app.update()
+        assert app.stamp_preset_box.get() == "养老保险"
+        # 非回单页隐藏存档按钮
+        assert app.progress_button.winfo_manager() == ""
+
+        # 切换险种下拉立即自动套用位置与图片，无需再手动点「套用预设」也不弹模态框
+        app.stamp_preset_choice.set("生育保险")
+        app.stamp_preset_box.event_generate("<<ComboboxSelected>>")
+        app.update()
+        assert len(app.stamp_overlays) == 1
+        assert app.stamp_overlays[0]["preset_role"] == "stamp"
+        assert float(app.stamp_overlays[0]["x"].get()) > 190
+        assert app.stamp_overlays[0]["label_var"].get() == "公章"
+
+        # 手动改了坐标后「恢复默认位置」只还原位置、保留当前图片
+        app.stamp_overlays[0]["x"].set("123.45")
+        app.stamp_overlays[0]["image"].set("D:/fake/custom_seal.png")
+        app.reset_stamp_positions()
+        assert float(app.stamp_overlays[0]["x"].get()) == 194.03
+        assert app.stamp_overlays[0]["image"].get() == "D:/fake/custom_seal.png"
 
         # 坐标框中文句号/全角数字实时净化，不吞正在输入的小数点
         row = app.stamp_overlays[0]
@@ -39,9 +58,13 @@ def test_lite_ui_navigation_and_coordinate_input():
         row["page"].set("２")
         assert row["page"].get() == "2"
 
-        # 回单批量导出功能完整保留在「回单模板填写」页
+        # 回单批量导出功能完整保留在「回单模板填写」页，默认模板为回单类
         app.switch_page("fill")
         assert app.current_page == "fill"
+        assert app.progress_button.winfo_manager() == "pack"
+        tpl_idx = app.current_template()
+        assert tpl_idx is not None and app.templates[tpl_idx][0].get("kind") == "receipt"
+        assert "回单" in app.empty_template_kind.get()
         assert app.export_button.winfo_exists()
         assert app.export_button.itemcget(app.export_button._text_id, "text") == "批量导出…"
 

@@ -130,3 +130,16 @@ def test_role_image_picker_changes_only_matching_row(monkeypatch):
     assert fake.stamp_overlays[1]["y"].get() == "30.18"
     assert store["stamp_presets"]["pension"]["stamp"].endswith("stamp_only.png")
     root.destroy()
+
+
+def test_blank_preview_uses_landscape_a4_so_pension_seal_is_visible():
+    """空白预览用横版 A4：养老预设 X≈222mm 的公章应落在示意纸内可见。"""
+    pension = stamp_presets.preset_overlay_rows("pension")
+    img = pdf_stamp.render_preview(None, pension, max_width=900, max_height=640, page_number=1)
+    assert img.width > img.height  # 横版
+    x_ratio = 222.21 / 297.0
+    y_ratio = 30.18 / 210.0
+    region = img.crop((int(img.width * x_ratio), int(img.height * y_ratio),
+                       int(img.width * (x_ratio + 0.1)), int(img.height * (y_ratio + 0.2)))).convert("RGB")
+    non_white = sum(1 for r, g, b in region.getdata() if r < 245 or g < 245 or b < 245)
+    assert non_white > 50

@@ -100,13 +100,14 @@ def show_warning(title: str, message: str, parent=None):
     return _message(title, message, parent, "warning")
 
 
-def ask_yes_no(title: str, message: str, parent=None, confirm_text: str = "继续") -> bool:
+def ask_yes_no(title: str, message: str, parent=None, confirm_text: str = "继续",
+               cancel_text: str = "取消") -> bool:
     window, outer, body = _base(title, parent)
     tk.Label(body, text=message, bg=DIALOG_BG, fg=DIALOG_TEXT,
-             justify="left", anchor="w", wraplength=420,
+             justify="left", anchor="w", wraplength=440,
              font=("Microsoft YaHei UI", 10)).pack(fill="x")
     actions = _actions(body)
-    Button(actions, text="取消", command=lambda: _finish(window, False), kind="secondary",
+    Button(actions, text=cancel_text, command=lambda: _finish(window, False), kind="secondary",
            bg=DIALOG_BG, height=30).pack(side="right", padx=(8, 0))
     Button(actions, text=confirm_text, command=lambda: _finish(window, True), kind="primary",
            bg=DIALOG_BG, height=30).pack(side="right")

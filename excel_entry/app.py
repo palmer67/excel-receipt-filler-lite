@@ -219,6 +219,18 @@ def template_names(templates):
     return [str(config.get("name") or "") for config, _path in templates]
 
 
+def template_kind_hint(templates, name):
+    """返回模板下拉旁的简短类型说明，标明当前选的是回单凭证还是缴费明细表。"""
+    names = template_names(templates)
+    index = names.index(name) if name in names else None
+    kind = templates[index][0].get("kind") if index is not None and index < len(templates) else ""
+    if kind == "detail":
+        return "（缴费明细表，不是回单凭证）"
+    if kind == "receipt" or (index is not None and str(name or "").startswith("回单")):
+        return "（回单凭证模板）"
+    return "（自定义模板）"
+
+
 def template_import_key(config):
     """按模板记忆导入参数的键：模板显示名（如 医保缴费明细 / 生育缴费明细）。"""
     if not isinstance(config, dict):
@@ -562,7 +574,7 @@ class App(tk.Tk):
         self.empty_state = tk.Frame(self.fill_tab, bg=WINDOW_BG)
         tk.Label(self.empty_state, text="回单批量导出", bg=WINDOW_BG, fg=TEXT_STRONG,
                  font=(FONT_FAMILY, 15, "bold")).pack(pady=(0, 6))
-        tk.Label(self.empty_state, text="导入整理好的客户 Excel，或打开上次的工作进度继续。",
+        tk.Label(self.empty_state, text="导入客户发来的明细 / 流水 Excel，核对字段后批量生成回单。",
                  bg=WINDOW_BG, fg=MUTED, font=BODY_FONT).pack(pady=(0, 16))
         start_row = tk.Frame(self.empty_state, bg=WINDOW_BG)
         start_row.pack()
@@ -570,15 +582,20 @@ class App(tk.Tk):
                bg=WINDOW_BG).pack(side="left")
         Button(start_row, text="打开已有进度", command=self.open_session, kind="secondary",
                bg=WINDOW_BG).pack(side="left", padx=(8, 0))
-        # 空状态也允许先选输出模板：导入预填与成功后的参数记忆都按所选模板走
+        tk.Label(self.empty_state, text="支持 .xlsx / .xlsm 文件，不要求固定格式；列名对不上时会引导手动对应。也可打开上次保存的进度继续。",
+                 bg=WINDOW_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(pady=(12, 0))
+        # 空状态也允许先选输出模板：默认选回单凭证类模板，并标明当前所选模板的类型
         template_row = tk.Frame(self.empty_state, bg=WINDOW_BG)
         template_row.pack(pady=(14, 0))
         tk.Label(template_row, text="输出模板", bg=WINDOW_BG, fg=MUTED, font=BODY_FONT).pack(
             side="left", padx=(0, 8))
         self.empty_template = tk.StringVar()
+        self.empty_template_kind = tk.StringVar(value="")
         self.empty_template_box = Combobox(template_row, textvariable=self.empty_template, values=(),
                                            width=22, bg=WINDOW_BG, state="readonly")
         self.empty_template_box.pack(side="left")
+        tk.Label(template_row, textvariable=self.empty_template_kind, bg=WINDOW_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 0))
         self.empty_template_box.bind("<<ComboboxSelected>>", self.on_empty_template_selected)
         self.empty_state.place(relx=0.5, rely=0.44, anchor="center")
         # 筛掉全部记录时的提示：只剩表头会让人以为卡住了
@@ -605,8 +622,8 @@ class App(tk.Tk):
 
     # 叠图行各列 (列号, minsize, weight)，表头与每一行共用同一套列宽约束保证上下对齐
     _STAMP_GRID_SPECS = (
-        (0, 44, 0), (1, 110, 1), (2, 60, 0), (3, 66, 0), (4, 66, 0),
-        (5, 66, 0), (6, 66, 0), (7, 52, 0), (8, 64, 0), (9, 44, 0),
+        (0, 68, 0), (1, 100, 1), (2, 62, 0), (3, 64, 0), (4, 64, 0),
+        (5, 64, 0), (6, 64, 0), (7, 62, 0), (8, 64, 0), (9, 40, 0),
     )
 
     @classmethod
@@ -634,10 +651,10 @@ class App(tk.Tk):
         self._page_header(
             self.stamp_tab,
             "PDF 盖章加图",
-            "给 PDF 批量加上公章和二维码；套用险种预设一键定位，换公司只需换图片。",
-            "坐标与尺寸单位均为毫米，原点位于页面左上角。页码留空 = 每页都放，填数字 = 只放该页（例如二维码只在第 1 页）；"
-            "勾选「文字下」= 图片放在文字下层不遮字，取消勾选 = 图片盖在文字/表格线上方。预设可叠加后按「开始盖章加图」输出到新目录，"
-            "不会修改源 PDF。")
+            "给 PDF 批量加上公章和二维码；选险种自动定位，换公司只需在对应行换图。",
+            "切换险种会自动填好位置和默认图片，换公司只需在对应行点「换图…」，位置尺寸不变、图片按险种记忆。"
+            "坐标与尺寸单位均为毫米（mm），原点在页面左上角；「仅第几页」留空 = 每页都放，填 1 = 只放第 1 页；"
+            "勾选「文字下」= 图片垫在文字下层不遮字。处理结果输出到新文件夹，不会修改源 PDF。")
 
         body = tk.Frame(self.stamp_tab, bg=WINDOW_BG)
         body.pack(fill="both", expand=True)
@@ -703,10 +720,10 @@ class App(tk.Tk):
                bg=PANEL_BG, height=30, font_size=9).pack(side="left")
         Button(src_btns, text="选单个 PDF…", command=self.choose_stamp_pdf_file, kind="secondary",
                bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(6, 0))
-        tk.Label(c1, text="保存位置", **label_kw).grid(row=1, column=0, sticky="w", pady=4)
+        tk.Label(c1, text="保存到目录", **label_kw).grid(row=1, column=0, sticky="w", pady=4)
         Entry(c1, textvariable=self.stamp_output_dir, width=24, bg=PANEL_BG).grid(
             row=1, column=1, sticky="ew", padx=(12, 8), pady=4)
-        Button(c1, text="选目录…", command=self.choose_stamp_output_dir, kind="secondary",
+        Button(c1, text="选择位置…", command=self.choose_stamp_output_dir, kind="secondary",
                bg=PANEL_BG, height=30, font_size=9).grid(row=1, column=2, sticky="w", pady=4)
 
         tk.Label(c1, text="单位简称", **label_kw).grid(row=2, column=0, sticky="w", pady=4)
@@ -715,51 +732,49 @@ class App(tk.Tk):
         ttk.Checkbutton(c1, text="同时打包同名 ZIP", variable=self.stamp_make_zip,
                         style="Card.TCheckbutton",
                         command=self._refresh_stamp_folder_preview).grid(row=2, column=2, sticky="w", pady=4)
-        tk.Label(c1, text="导出文件夹", **label_kw).grid(row=3, column=0, sticky="nw", pady=(2, 4))
-        tk.Label(c1, textvariable=self.stamp_folder_preview, bg=PANEL_BG, fg=ACCENT,
-                 font=(FONT_FAMILY, 9), anchor="w", justify="left", wraplength=330).grid(
+        tk.Label(c1, text="新建文件夹", **label_kw).grid(row=3, column=0, sticky="nw", pady=(2, 4))
+        tk.Label(c1, textvariable=self.stamp_folder_preview, bg=PANEL_BG, fg=TEXT_STRONG,
+                 font=(FONT_FAMILY, 9), anchor="w", justify="left", wraplength=450).grid(
             row=3, column=1, columnspan=2, sticky="ew", padx=(12, 8), pady=(2, 4))
         self.stamp_unit_short.trace_add("write", lambda *_: self._on_stamp_unit_var_change())
 
-        # 卡片 2：险种预设与按角色换图
-        _c2, c2 = self._card(left, "险种位置预设")
-        c2.columnconfigure(1, weight=1)
+        # 卡片 2：险种预设（选中下拉即自动套用位置与图片）
+        _c2, c2 = self._card(left, "险种预设（选中即自动套用）")
         preset_bar = tk.Frame(c2, bg=PANEL_BG)
-        preset_bar.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        preset_bar.pack(fill="x")
         tk.Label(preset_bar, text="险种", **label_kw).pack(side="left")
-        self.stamp_preset_choice = tk.StringVar(value=stamp_presets.preset_labels()[0])
+        self.stamp_preset_choice = tk.StringVar(value=stamp_presets.preset_full_labels()[0])
+        self.stamp_preset_default_img = tk.BooleanVar(value=False)  # 兼容旧逻辑，界面改由按钮触发
         self.stamp_preset_box = Combobox(preset_bar, textvariable=self.stamp_preset_choice,
-                                         values=stamp_presets.preset_labels(), width=16,
+                                         values=stamp_presets.preset_full_labels(), width=12,
                                          bg=PANEL_BG, state="readonly")
-        self.stamp_preset_box.pack(side="left", padx=(12, 8))
-        Button(preset_bar, text="套用预设", command=self.apply_stamp_preset, kind="secondary",
+        self.stamp_preset_box.pack(side="left", padx=(12, 10))
+        Button(preset_bar, text="恢复默认位置", command=self.reset_stamp_positions, kind="secondary",
                bg=PANEL_BG, height=30, font_size=9).pack(side="left")
-        self.stamp_preset_default_img = tk.BooleanVar(value=False)
-        ttk.Checkbutton(preset_bar, text="本次套用强制用内置图", variable=self.stamp_preset_default_img,
-                        style="Card.TCheckbutton").pack(side="left", padx=(12, 0))
-        self.stamp_preset_img_frame = tk.Frame(c2, bg=PANEL_BG)
-        self.stamp_preset_img_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 0))
-        tk.Label(c2, text="只换图不动位置尺寸，改过的用图自动按险种记忆；下方列表可再微调坐标。",
-                 bg=PANEL_BG, fg=MUTED, font=(FONT_FAMILY, 8), anchor="w").grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        self.stamp_preset_box.bind("<<ComboboxSelected>>", lambda _e: self._refresh_stamp_preset_role_pickers())
-        self._refresh_stamp_preset_role_pickers()
+        Button(preset_bar, text="恢复默认图片", command=self.reset_stamp_default_images, kind="quiet",
+               bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(6, 0))
+        self.stamp_preset_box.bind("<<ComboboxSelected>>", lambda _e: self.apply_stamp_preset(confirm=False))
+        tk.Label(c2, text="选择险种会自动填好位置和默认图；换公司只需在下方对应行点「换图…」，位置尺寸不变、图片按险种自动记忆。",
+                 bg=PANEL_BG, fg=MUTED, font=(FONT_FAMILY, 9), anchor="w", justify="left",
+                 wraplength=680).pack(fill="x", pady=(8, 0))
 
-        # 卡片 3：叠加图片列表（坐标表格对齐）
-        _c3, c3 = self._card(left, "叠加图片（坐标单位 mm）", expand=True)
+        # 卡片 3：唯一的图片与位置编辑表（不再另设重复选图行）
+        _c3, c3 = self._card(left, "图片与放置位置", expand=True)
         actions_row = tk.Frame(c3, bg=PANEL_BG)
-        actions_row.pack(fill="x", pady=(0, 8))
+        actions_row.pack(fill="x", pady=(0, 6))
         Button(actions_row, text="开始盖章加图", command=self.run_stamp, kind="primary",
                bg=PANEL_BG, height=32, padx=20).pack(side="left")
-        Button(actions_row, text="添加图片", command=self.add_stamp_row, kind="secondary",
+        Button(actions_row, text="添加其他图片", command=self.add_stamp_row, kind="secondary",
                bg=PANEL_BG, height=30, font_size=9).pack(side="left", padx=(8, 0))
-        tk.Label(actions_row, text="页码留空 = 每页都放", bg=PANEL_BG, fg=MUTED,
-                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(12, 0))
+        tk.Label(actions_row, text="坐标单位：毫米（mm），原点在页面左上角",
+                 bg=PANEL_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(side="left", padx=(12, 0))
+        tk.Label(c3, text="「仅第几页」留空 = 每页都放，填 1 = 只放第 1 页；勾选「文字下」= 图片垫在文字下层、不遮字。",
+                 bg=PANEL_BG, fg=MUTED, font=(FONT_FAMILY, 8), anchor="w").pack(fill="x", pady=(0, 6))
 
         head = tk.Frame(c3, bg=PANEL_RAISED)
         head.pack(fill="x")
         self._configure_stamp_grid(head)
-        for col, text in ((0, "图号"), (1, "图片路径"), (2, ""), (3, "X"), (4, "Y"),
+        for col, text in ((0, "内容"), (1, "图片路径"), (2, ""), (3, "X"), (4, "Y"),
                           (5, "宽"), (6, "高"), (7, "仅第几页"), (8, "文字下"), (9, "")):
             tk.Label(head, text=text, bg=PANEL_RAISED, fg=MUTED, font=(FONT_FAMILY, 8),
                      anchor="w" if col in (1, 3, 4, 5, 6) else "center").grid(
@@ -790,7 +805,7 @@ class App(tk.Tk):
                "y": y_var, "width": width_var, "height": height_var, "page": page_var,
                "below": below_var, "preset_key": data.get("preset_key"),
                "preset_role": data.get("preset_role")}
-        Button(frame, text="选择", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
+        Button(frame, text="换图…", command=lambda r=row: self.choose_stamp_image(r), kind="secondary",
                bg=PANEL_BG, height=28, font_size=9, padx=8).grid(row=0, column=2, padx=(0, 4), sticky="w")
         for col, key in ((3, "x"), (4, "y"), (5, "width"), (6, "height"), (7, "page")):
             Entry(frame, textvariable=row[key], width=6, bg=PANEL_BG, height=30).grid(
@@ -810,7 +825,9 @@ class App(tk.Tk):
 
     def renumber_stamp_rows(self):
         for index, row in enumerate(self.stamp_overlays, 1):
-            row["label_var"].set(f"图片{index}")
+            role = row.get("preset_role")
+            role_text = {"qr": "二维码", "stamp": "公章"}.get(role) or f"图片{index}"
+            row["label_var"].set(role_text)
 
     def remove_stamp_row(self, row):
         if row in self.stamp_overlays:
@@ -862,6 +879,13 @@ class App(tk.Tk):
             if legacy_single and not str(item.get("page") or "").strip():
                 item["page"] = legacy_page
             self.add_stamp_row(item)
+        self.renumber_stamp_rows()
+        preset_keys = {row.get("preset_key") for row in self.stamp_overlays if row.get("preset_key")}
+        if len(preset_keys) == 1:
+            try:
+                self.stamp_preset_choice.set(stamp_presets.preset_full_label(next(iter(preset_keys))))
+            except ValueError:
+                pass
         self.schedule_stamp_preview()
 
     def save_stamp_settings(self):
@@ -878,34 +902,8 @@ class App(tk.Tk):
             logging.exception("failed to save pdf stamp settings")
 
     def _refresh_stamp_preset_role_pickers(self):
-        """按当前下拉险种展示该险种专属的图片槽位（养老/工伤 2 个：二维码+公章；医保/生育 1 个：公章）。"""
-        frame = getattr(self, "stamp_preset_img_frame", None)
-        if frame is None:
-            return
-        for child in list(frame.winfo_children()):
-            child.destroy()
-        frame.columnconfigure(1, weight=1)
-        key = stamp_presets.preset_key_for_label(self.stamp_preset_choice.get())
-        settings = load_settings()
-        saved = stamp_presets.saved_images_for(settings, key)
-        use_builtin = bool(self.stamp_preset_default_img.get())
-        specs = stamp_presets.preset_item_specs(key)
-        for index, spec in enumerate(specs):
-            default_img = stamp_presets.default_preset_image(spec["file"])
-            current_img = default_img if (use_builtin or not saved.get(spec["role"])) else saved[spec["role"]]
-            var = tk.StringVar(value=current_img)
-            scope_text = "仅第1页" if spec["page"] else "每页"
-            tk.Label(frame, text=f"{spec['role_label']}（{scope_text}）", bg=PANEL_BG, fg=TEXT,
-                     font=(FONT_FAMILY, 9), anchor="w").grid(row=index, column=0, sticky="w", pady=3)
-            frame.columnconfigure(0, minsize=168)
-            Entry(frame, textvariable=var, width=28, bg=PANEL_BG, height=30).grid(
-                row=index, column=1, sticky="ew", padx=(10, 6), pady=3)
-            Button(frame, text="选图…", kind="secondary", bg=PANEL_BG, height=28, font_size=9,
-                   command=lambda k=key, s=spec, v=var: self.choose_stamp_preset_role_image(k, s, v)
-                   ).grid(row=index, column=2, padx=(0, 4), pady=3)
-            Button(frame, text="恢复内置图", kind="quiet", bg=PANEL_BG, height=28, font_size=9,
-                   command=lambda k=key, s=spec, d=default_img: self.reset_stamp_preset_role_image(k, s, d)
-                   ).grid(row=index, column=3, pady=3)
+        """兼容保留：旧的上方重复选图槽位已合并进下方唯一表格，无需单独刷新。"""
+        return
 
     def choose_stamp_preset_role_image(self, key, spec, var):
         path = filedialog.askopenfilename(
@@ -944,26 +942,32 @@ class App(tk.Tk):
         self.schedule_stamp_preview()
         self.status.set(f"已把该险种「{spec['role_label']}」恢复为内置默认图片")
 
-    def apply_stamp_preset(self):
-        """一键填入所选险种的章/二维码位置预设，并沿用该险种上次改过的图片路径。"""
-        label = self.stamp_preset_choice.get()
-        key = stamp_presets.preset_key_for_label(label)
+    def apply_stamp_preset(self, confirm=True, use_default_images=None):
+        """填入所选险种的章/二维码位置预设，并沿用该险种上次改过的图片路径。
+
+        用户在界面主动切换下拉框时走 confirm=False 直接生效；程序化调用默认可保持旧确认行为。
+        """
+        full_label = stamp_presets.preset_full_label(self.stamp_preset_choice.get())
+        self.stamp_preset_choice.set(full_label)  # 兼容外部传入旧标签时同步显示为险种全称
+        key = stamp_presets.preset_key_for_label(full_label)
+        use_default = (bool(self.stamp_preset_default_img.get())
+                       if use_default_images is None else bool(use_default_images))
         non_empty = [row for row in self.stamp_overlays if row["image"].get().strip()]
         already_this_preset = bool(non_empty) and all(row.get("preset_key") == key for row in non_empty)
-        if non_empty and not already_this_preset:
+        if confirm and non_empty and not already_this_preset:
             new_specs = stamp_presets.preset_item_specs(key)
             lines = []
             for spec in new_specs:
                 where = f"只放第 {spec['page']} 页" if spec["page"] else "每页都放"
                 lines.append(f"  - {spec['role_label']}：{where}，X={spec['x']}、Y={spec['y']}")
-            use_img_note = ("本次勾选了「强制用内置图」，将先用内置图填入（不会抹掉已记忆的自定义图）。"
-                            if self.stamp_preset_default_img.get()
-                            else "图片自动用上方为该险种选好的图（没选过则用内置图）。")
+            use_img_note = ("本次使用默认内置图片填入（不会抹掉已记忆的自定义图）。"
+                            if use_default
+                            else "图片自动使用该险种上次换过的图（没换过则用默认图）。")
             if not ask_yes_no(
                     "套用险种预设",
-                    f"「{label}」固定需要 {len(new_specs)} 行图，套用后下方列表会变成：\n"
+                    f"切换为「{full_label}」后，图片列表会变成：\n"
                     + "\n".join(lines) + "\n\n"
-                    f"下方当前已填的 {len(non_empty)} 行会被上面 {len(new_specs)} 行替换（位置坐标自动填好）。\n"
+                    f"当前已填的 {len(non_empty)} 行会被替换（位置坐标自动填好）。\n"
                     + use_img_note + "\n\n是否替换？",
                     parent=self, confirm_text="替换并套用"):
                 return
@@ -975,14 +979,58 @@ class App(tk.Tk):
                 pass
         saved = stamp_presets.saved_images_for(load_settings(), key)
         rows = stamp_presets.preset_overlay_rows(
-            key, saved_images=saved, use_default_images=bool(self.stamp_preset_default_img.get()))
+            key, saved_images=saved, use_default_images=use_default)
         for item in rows:
             self.add_stamp_row(item)
         self.renumber_stamp_rows()
-        self._refresh_stamp_preset_role_pickers()
         self.schedule_stamp_preview()
         self.save_stamp_settings()
-        self.status.set(f"已套用「{label}」位置预设（共 {len(rows)} 行；要换章/二维码直接在上面改对应那项的图）")
+        self.status.set(f"已按「{full_label}」填好 {len(rows)} 项图片与位置；换公司换章点对应行的「换图…」即可")
+
+    def reset_stamp_positions(self):
+        """恢复当前险种预设的位置尺寸，保留当前已换好的图片。"""
+        try:
+            key = stamp_presets.preset_key_for_label(self.stamp_preset_choice.get())
+        except ValueError:
+            return
+        specs = {(s["role"]): s for s in stamp_presets.preset_item_specs(key)}
+        touched = 0
+        for row in self.stamp_overlays:
+            spec = specs.get(row.get("preset_role")) if row.get("preset_key") == key else None
+            if spec:
+                for field_name in ("x", "y", "width", "height", "page"):
+                    row[field_name].set(str(spec[field_name]))
+                touched += 1
+        if not touched:
+            self.apply_stamp_preset(confirm=False, use_default_images=False)
+            return
+        self.schedule_stamp_preview()
+        self.save_stamp_settings()
+        self.status.set("已恢复默认位置尺寸（当前图片保持不变）")
+
+    def reset_stamp_default_images(self):
+        """把当前险种的章/二维码恢复为默认图片，并清除该险种记住的自定义图片路径；坐标不动。"""
+        try:
+            key = stamp_presets.preset_key_for_label(self.stamp_preset_choice.get())
+        except ValueError:
+            return
+        specs = {s["role"]: s for s in stamp_presets.preset_item_specs(key)}
+        settings = load_settings()
+        for role in specs:
+            stamp_presets.save_preset_role_image(settings, key, role, "")
+        save_settings(settings)
+        touched = 0
+        for row in self.stamp_overlays:
+            spec = specs.get(row.get("preset_role")) if row.get("preset_key") == key else None
+            if spec:
+                row["image"].set(stamp_presets.default_preset_image(spec["file"]))
+                touched += 1
+        if not touched:
+            self.apply_stamp_preset(confirm=False, use_default_images=True)
+            return
+        self.schedule_stamp_preview()
+        self.save_stamp_settings()
+        self.status.set("已恢复默认章和二维码图片（位置尺寸未动，同时清除了本险种之前记住的自定义图）")
 
     def choose_stamp_pdf_dir(self):
         directory = filedialog.askdirectory(parent=self, title="选择包含 PDF 的文件夹")
@@ -993,7 +1041,7 @@ class App(tk.Tk):
             self.save_stamp_settings()
 
     def choose_stamp_pdf_file(self):
-        path = filedialog.askopenfilename(parent=self, title="选择单个 PDF 文件（测试用）",
+        path = filedialog.askopenfilename(parent=self, title="选择单个 PDF 文件",
                                           filetypes=[("PDF 文件", "*.pdf")])
         if path:
             self.stamp_pdf_dir.set(str(Path(path).resolve()))
@@ -1058,7 +1106,7 @@ class App(tk.Tk):
         groups = export_naming.group_insights_by_insurance(getattr(self, "_stamp_insights", []))
         unit = export_naming.sanitize_component(self.stamp_unit_short.get().strip(), "单位简称")
         if not groups:
-            self.stamp_folder_preview.set("选 PDF 后自动生成「单位_险种_起止月份_叠图版」文件夹")
+            self.stamp_folder_preview.set("自动在上方目录下新建「单位_险种_起止月份_叠图版」文件夹")
             return
         names = []
         for group in groups:
@@ -1066,11 +1114,13 @@ class App(tk.Tk):
             end = group["end"] or "YYYYMM"
             names.append(export_naming.batch_folder_name(unit, group["full"] or group["short"],
                                                          start, end, "叠图版"))
-        suffix = "（附同名 ZIP）" if self.stamp_make_zip.get() else ""
+        zip_word = f"和 {len(names)} 个同名 ZIP" if (self.stamp_make_zip.get() and len(names) > 1) else (
+            "（附同名 ZIP）" if self.stamp_make_zip.get() else "")
         if len(names) == 1:
-            self.stamp_folder_preview.set(names[0] + suffix)
+            self.stamp_folder_preview.set(names[0] + zip_word)
         else:
-            self.stamp_folder_preview.set(f"按险种分别创建 {len(names)} 个文件夹，例如：{names[0]}{suffix}")
+            self.stamp_folder_preview.set(
+                f"按险种各建一套：共 {len(names)} 个文件夹{zip_word}\n例如：{names[0]}")
 
     def choose_stamp_image(self, row):
         path = filedialog.askopenfilename(
@@ -1082,6 +1132,7 @@ class App(tk.Tk):
             self.schedule_stamp_preview()
             self.save_stamp_settings()
             self._refresh_stamp_preset_role_pickers()
+            self.status.set("已更换该图片（位置尺寸未动）；若属于预设险种，下次套用时会自动记住这张图")
 
     def schedule_stamp_preview(self):
         if not hasattr(self, "stamp_preview_widget"):
@@ -1112,7 +1163,7 @@ class App(tk.Tk):
         from .pdf_stamp import list_pdfs
 
         pdf_path = None
-        label = "A4 空白页预览（选择 PDF 文件或文件夹后显示实际页面）"
+        label = "横版 A4 空白页位置示意（未选 PDF，选后显示实际页面）"
         source_text = self.stamp_pdf_dir.get().strip()
         if source_text:
             source_path = Path(source_text)
@@ -1121,11 +1172,11 @@ class App(tk.Tk):
                 pdf_path = pdfs[0]
                 label = f"{pdfs[0].name}"
             elif source_path.is_file():
-                label = "所选文件不是 PDF，按 A4 空白页预览"
+                label = "所选文件不是 PDF，按横版 A4 示意"
             elif source_path.is_dir():
-                label = "文件夹里没有 PDF，按 A4 空白页预览"
+                label = "文件夹里没有 PDF，按横版 A4 示意"
             else:
-                label = "路径不存在，按 A4 空白页预览"
+                label = "路径不存在，按横版 A4 示意"
         return pdf_path, label
 
     @staticmethod
@@ -1555,10 +1606,10 @@ class App(tk.Tk):
                         style="Card.TCheckbutton",
                         command=self.on_batch_scan_option_change).pack(side="left", padx=(10, 0))
 
-        tk.Label(dirs, text="保存位置", **label_kw).grid(row=1, column=0, sticky="w", pady=5)
+        tk.Label(dirs, text="保存到目录", **label_kw).grid(row=1, column=0, sticky="w", pady=5)
         Entry(dirs, textvariable=self.batch_output_dir, width=30, bg=PANEL_BG).grid(
             row=1, column=1, sticky="ew", padx=(12, 8), pady=5)
-        Button(dirs, text="选目录…", command=self.choose_batch_output_dir, kind="secondary",
+        Button(dirs, text="选择位置…", command=self.choose_batch_output_dir, kind="secondary",
                bg=PANEL_BG, height=30, font_size=9).grid(row=1, column=2, sticky="w", pady=5)
 
         tk.Label(dirs, text="匹配模板", **label_kw).grid(row=2, column=0, sticky="w", pady=5)
@@ -1581,8 +1632,8 @@ class App(tk.Tk):
                         command=self._refresh_batch_folder_preview).grid(row=3, column=2, sticky="w", pady=5)
         self.batch_unit_short.trace_add("write", lambda *_: self._on_batch_unit_var_change())
 
-        tk.Label(dirs, text="导出文件夹", **label_kw).grid(row=4, column=0, sticky="nw", pady=(2, 5))
-        tk.Label(dirs, textvariable=self.batch_folder_preview, bg=PANEL_BG, fg=ACCENT,
+        tk.Label(dirs, text="新建文件夹", **label_kw).grid(row=4, column=0, sticky="nw", pady=(2, 5))
+        tk.Label(dirs, textvariable=self.batch_folder_preview, bg=PANEL_BG, fg=TEXT_STRONG,
                  font=(FONT_FAMILY, 9), anchor="w", justify="left", wraplength=820).grid(
             row=4, column=1, columnspan=2, sticky="ew", padx=(12, 8), pady=(2, 5))
         self.refresh_batch_template_choices()
@@ -1735,20 +1786,21 @@ class App(tk.Tk):
         groups = self._batch_export_groups()
         unit = export_naming.sanitize_component(self.batch_unit_short.get().strip(), "单位简称")
         if not groups:
-            self.batch_folder_preview.set("选择源文件夹后自动生成「单位_险种_起止月份_明细表」文件夹")
+            self.batch_folder_preview.set("自动在上方目录下新建「单位_险种_起止月份_明细表」文件夹（按险种分组）")
             return
         names = []
         for group in groups:
             start = group["start"] or "YYYYMM"
             end = group["end"] or "YYYYMM"
             names.append(export_naming.batch_folder_name(unit, group["full"], start, end, "明细表"))
-        suffix = "（附同名 ZIP）" if self.batch_make_zip.get() else ""
+        zip_word = f"和 {len(names)} 个同名 ZIP" if (self.batch_make_zip.get() and len(names) > 1) else (
+            "（附同名 ZIP）" if self.batch_make_zip.get() else "")
         if len(names) == 1:
-            self.batch_folder_preview.set(names[0] + suffix)
+            self.batch_folder_preview.set(names[0] + zip_word)
         else:
-            shown = "、".join(names[:3])
-            more = f" 等 {len(names)} 个文件夹" if len(names) > 3 else f"（共 {len(names)} 个文件夹）"
-            self.batch_folder_preview.set(shown + more + suffix)
+            kinds = "、".join(group["full"] for group in groups)
+            self.batch_folder_preview.set(
+                f"按险种各建一套：共 {len(names)} 个文件夹{zip_word}（{kinds}）\n例如：{names[0]}")
 
     def on_batch_scan_option_change(self):
         if self.batch_input_dir.get().strip():
@@ -1894,6 +1946,9 @@ class App(tk.Tk):
         tk.Label(outer, text=f"{item.relative}　|　模板：{item.template_name}　|　"
                              f"{item.rows_count} 人，合计 {item.amount}，{item.pages} 页",
                  bg=DIALOG_BG, fg=TEXT_STRONG, font=(FONT_FAMILY, 11, "bold"), anchor="w").pack(fill="x")
+        tk.Label(outer, text="可在此修改：单位名称、编号、险种类型、费款所属期、经办/打印日期等抬头信息。\n"
+                             "注意：明细金额/合计不符、身份证号位数不对属于源表内容问题，需修改源 Excel 后重新扫描，本窗口改不了明细行。",
+                 bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 9), justify="left", anchor="w").pack(fill="x", pady=(4, 0))
 
         status_var = tk.StringVar()
         status_label = tk.Label(outer, textvariable=status_var, bg=DIALOG_BG, fg=DANGER_TEXT,
@@ -2117,9 +2172,12 @@ class App(tk.Tk):
         format_label = detail_batch.EXPORT_FORMAT_LABELS.get(export_format, export_format)
         make_zip = bool(self.batch_make_zip.get())
 
+        want_pdf_export = export_format in ("both", "pdf")
+
         def work(progress):
             all_results = []
             directories = []
+            stamp_candidates = []
             zips = []
             totals = {"total": 0, "success": 0, "failed": 0, "cancelled": 0}
             total_groups = len(groups)
@@ -2157,9 +2215,12 @@ class App(tk.Tk):
                     batch_dir.rmdir()
                     continue
                 directories.append(str(batch_dir))
+                if want_pdf_export and res["success"] > 0:
+                    stamp_candidates.append({"dir": str(batch_dir), "ins_full": group["full"]})
                 if make_zip and res["success"] > 0:
                     zips.append(str(export_naming.create_zip_archive(batch_dir)))
             return {**totals, "results": all_results, "directories": directories,
+                    "stamp_candidates": stamp_candidates,
                     "zips": zips, "directory": directories[0] if directories else str(output_root),
                     "report": ""}
 
@@ -2198,11 +2259,46 @@ class App(tk.Tk):
                     for entry in failures[:8])
                 if len(failures) > 8:
                     message += f"\n… 另有 {len(failures) - 8} 份"
-                show_warning("批量导出结果", message, parent=self)
-            else:
-                show_info("批量导出结果", message, parent=self)
+            candidates = list(result.get("stamp_candidates") or [])
+            if not candidates:
+                if failures:
+                    show_warning("批量导出结果", message, parent=self)
+                else:
+                    show_info("批量导出结果", message, parent=self)
+                return
+            # 提供一键接力：省去用户重新切页、重新找文件夹、手动套险种的步骤
+            cand = candidates[0]
+            more_note = (f"\n（本批共 {len(candidates)} 个险种文件夹，本次先带入「{cand['ins_full']}」；"
+                         "其余险种可在盖章页手动选择对应文件夹。）" if len(candidates) > 1 else "")
+            go = ask_yes_no(
+                "批量导出结果",
+                message + more_note + "\n\n是否现在直接给刚导出的 PDF 盖章加图？\n"
+                "（自动带入 PDF 文件夹、单位简称和对应险种的位置预设，保存位置与上方一致）",
+                parent=self, confirm_text="去盖章加图", cancel_text="暂不")
+            if go:
+                self.handoff_to_stamp(cand["dir"], output_root, unit_short, cand["ins_full"])
 
         self.run_job(work, complete)
+
+    def handoff_to_stamp(self, pdf_dir, output_root, unit_short: str, ins_full: str = ""):
+        """明细导出后跳转到 PDF 盖章加图页，自动带好 PDF 来源、保存位置、单位简称与险种预设。"""
+        self.switch_page("stamp")
+        self.stamp_pdf_dir.set(str(pdf_dir))
+        self.stamp_output_dir.set(str(output_root))
+        self.stamp_preview_page.set("1")
+        self._set_stamp_unit(unit_short, auto=False)
+        self._refresh_stamp_insights(reset_unit=False)
+        self._set_stamp_unit(unit_short, auto=False)
+        if ins_full:
+            try:
+                self.stamp_preset_choice.set(stamp_presets.preset_full_label(ins_full))
+            except ValueError:
+                pass
+        self.apply_stamp_preset(confirm=False, use_default_images=False)
+        self.save_stamp_settings()
+        self.schedule_stamp_preview()
+        self.status.set(f"已带入刚导出的 PDF（{Path(pdf_dir).name}）与「{ins_full or self.stamp_preset_choice.get()}」位置；"
+                        "确认预览后点「开始盖章加图」")
 
     def hover_page(self, key, entering):
         """页签悬停：非当前页悬停变主色蓝。"""
@@ -2227,6 +2323,20 @@ class App(tk.Tk):
                 frame.pack(fill="both", expand=True, padx=16, pady=(12, 10))
             else:
                 frame.pack_forget()
+        # 「存档 / 进度」只服务于回单批次，非回单页隐藏以免误导
+        if hasattr(self, "progress_button"):
+            if key == "fill":
+                if not self.progress_button.winfo_manager():
+                    self.progress_button.pack(side="right")
+            else:
+                self.progress_button.pack_forget()
+        # 切页重置底部状态提示，避免把上一页的操作结果带到当前页
+        if not getattr(self, "busy", False) and hasattr(self, "status"):
+            self.status.set({
+                "batch": "明细批量导出：先选源文件夹自动扫描校验，全部通过后再导出。",
+                "stamp": "PDF 盖章加图：选择 PDF 来源和险种，右侧预览确认位置后开始盖章加图。",
+                "fill": "回单批量导出：导入客户 Excel 后核对字段，再批量导出。",
+            }[key])
 
     @staticmethod
     def _page_header(parent, title, subtitle, help_text):
@@ -2337,11 +2447,14 @@ class App(tk.Tk):
         self.refresh_records()
 
     def refresh_empty_template_selector(self):
-        """空状态的输出模板下拉与当前模板保持同步。"""
+        """空状态的输出模板下拉与当前模板保持同步，并标明是回单还是明细表。"""
         names = template_names(self.templates)
         self.empty_template_box["values"] = names
         index = self.current_template()
         self.empty_template.set(names[index] if index is not None and index < len(names) else "")
+        hint = getattr(self, "empty_template_kind", None)
+        if hint is not None and hasattr(hint, "set"):
+            hint.set(template_kind_hint(self.templates, self.empty_template.get()))
 
     def on_empty_template_selected(self, _event=None):
         index = self.empty_template_box.current()
@@ -2351,6 +2464,9 @@ class App(tk.Tk):
             index = names.index(name) if name in names else -1
         if 0 <= index < len(self.templates):
             self.choose_template(index)
+        hint = getattr(self, "empty_template_kind", None)
+        if hint is not None and hasattr(hint, "set"):
+            hint.set(template_kind_hint(self.templates, self.empty_template.get()))
 
     def unexported_record_count(self):
         auto_skipped = set()
@@ -3072,6 +3188,10 @@ class App(tk.Tk):
     def refresh_templates(self):
         old = self.template_index
         if self.templates:
+            if old is None or old < 0:
+                # 首次加载默认选第一个「回单」类模板，避免排在首位的缴费明细被误当回单默认输出
+                old = next((i for i, (cfg, _p) in enumerate(self.templates)
+                            if isinstance(cfg, dict) and cfg.get("kind") == "receipt"), 0)
             self.template_index = min(max(0, old), len(self.templates) - 1)
         else:
             self.template_index = -1

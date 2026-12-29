@@ -288,7 +288,9 @@ def render_preview(pdf_path, overlays, max_width=300, max_height=430, page_numbe
     from PIL import Image, ImageDraw
     import pymupdf
 
-    page_width_pt, page_height_pt = A4_PT
+    # 空白示意页默认用横版 A4：四套险种的公章/二维码坐标按横版表设计（如公章 X≈222mm），
+    # 若用竖版 A4（宽 210mm）公章会落在页面外看不见。
+    page_width_pt, page_height_pt = A4_PT[1], A4_PT[0]
     page_layer = None
     if pdf_path:
         path = Path(pdf_path)
@@ -315,6 +317,16 @@ def render_preview(pdf_path, overlays, max_width=300, max_height=430, page_numbe
     if page_layer is None:
         draw = ImageDraw.Draw(canvas)
         draw.rectangle((0, 0, size[0] - 1, size[1] - 1), outline="#CBD5E1")
+        # 画浅灰示意表格线，模拟明细表版心，方便对照公章/二维码位置
+        margin_x, margin_y = int(size[0] * 0.03), int(size[1] * 0.06)
+        x0, x1 = margin_x, size[0] - margin_x
+        y0, y1 = margin_y, size[1] - int(size[1] * 0.08)
+        for row_i in range(13):
+            yy = y0 + (y1 - y0) * row_i // 12
+            draw.line((x0, yy, x1, yy), fill="#E2E8F0", width=1)
+        for col_f in (0.0, 0.05, 0.16, 0.30, 0.42, 0.52, 0.62, 0.72, 0.82, 0.92, 1.0):
+            xx = int(x0 + (x1 - x0) * col_f)
+            draw.line((xx, y0, xx, y1), fill="#E2E8F0", width=1)
     scale = canvas.width / page_width_pt
     below, above = [], []
     for overlay in overlays or []:

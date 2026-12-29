@@ -56,7 +56,10 @@ STAMP_PRESETS = {
     },
 }
 
+FULL_LABELS = {"pension": "养老保险", "injury": "工伤保险", "medical": "医疗保险", "maternity": "生育保险"}
+
 _LABEL_TO_KEY = {spec["label"]: key for key, spec in STAMP_PRESETS.items()}
+_LABEL_TO_KEY.update({v: k for k, v in FULL_LABELS.items()})
 _LABEL_TO_KEY.update({"养老": "pension", "工伤": "injury", "医保": "medical", "生育": "maternity"})
 
 
@@ -67,6 +70,14 @@ def preset_key_for_label(label: str) -> str:
     if text in _LABEL_TO_KEY:
         return _LABEL_TO_KEY[text]
     raise ValueError(f"未知的叠图预设：{text or '空'}")
+
+
+def preset_full_labels() -> list[str]:
+    return [FULL_LABELS[key] for key in STAMP_PRESET_ORDER]
+
+
+def preset_full_label(label_or_key: str) -> str:
+    return FULL_LABELS[preset_key_for_label(label_or_key)]
 
 
 def default_preset_image(filename: str) -> str:
