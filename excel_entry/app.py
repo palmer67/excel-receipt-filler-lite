@@ -24,7 +24,7 @@ from .domain import (DEFAULT_FILENAME_PATTERN, FILENAME_FIELDS, Record, Value, b
 from .batch_manifest import build_batch_manifest
 from .editors import PageEditor, WorkbookEditor
 from .excel_input import inspect_excel, read_excel
-from .pdf_template import export_pdf_statement, is_pdf_statement, is_pdf_template
+from .pdf_template import bank_route_template_name, export_pdf_statement, is_pdf_statement, is_pdf_template
 from .recognition import Page, Recognizer, page_record
 from .runtime import (enforce_offline, load_settings, ocr_available, portable_templates_root,
                       save_settings, user_root)
@@ -102,10 +102,11 @@ def group_detail_jobs(detail_jobs):
     return groups
 
 
-def record_status(record, issues, mappings_ready, auto_skipped=False):
+def record_status(record, issues, mappings_ready, auto_skipped=False, output_override=None):
     if record.skipped or auto_skipped:
         return "已跳过", ""
-    if record.output:
+    out_val = record.output if output_override is None else output_override
+    if out_val:
         return "已导出", "success"
     if record.error:
         return "导出失败", "problem"
@@ -166,6 +167,44 @@ def missing_batch_common(mappings_list, common):
 
 def missing_receipt_mappings(mappings):
     return [field for field in REQUIRED_RECEIPT_MAPPINGS if not mappings.get(field, "").strip()]
+
+
+def read_bank_excel_files(paths, *, user_header=None, user_first=None, already_keys=(),
+                          import_defaults=None, remembered=None, progress=None):
+    """批量读取多个银行流水 Excel：每个文件自动识别表头范围（或按用户统一行号覆盖），合并去重导入。"""
+    all_recs, keys_to_add, stats, errors = [], set(), [], []
+    dup_count = 0
+    already_set = set(already_keys or ())
+    total = max(1, len(paths))
+    for idx, raw_path in enumerate(paths, 1):
+        path = Path(raw_path).resolve()
+        if progress:
+            progress(f"正在读取 {idx}/{total}：{path.name}")
+        try:
+            meta = inspect_excel(path)
+            if not meta:
+                raise ValueError("未找到可读取的工作表")
+            sheet = max(meta, key=lambda s: len(meta[s].get("candidate_rows") or []))
+            h, s, e, _src = resolve_import_range(meta[sheet], import_defaults, remembered)
+            if user_header is not None:
+                h = user_header
+            if user_first is not None:
+                s = user_first
+            if user_header is not None or user_first is not None:
+                e = max(s, int(meta[sheet].get("last_data_row") or s))
+            if s > e or s < 1:
+                raise ValueError(f"数据范围无效（首行 {s}，末行 {e}）")
+            key = f"{path}|{sheet}|{h}|{s}|{e}"
+            if key in already_set:
+                dup_count += 1
+                continue
+            recs = read_excel(path, sheet, h, s, e, progress=progress)
+            all_recs.extend(recs)
+            keys_to_add.add(key)
+            stats.append((path.name, len(recs), sheet, h, s, e))
+        except Exception as exc:
+            errors.append((path.name, str(exc)))
+    return all_recs, keys_to_add, stats, errors, dup_count
 
 
 def missing_required_mappings(required, mappings):
@@ -519,6 +558,11 @@ class App(tk.Tk):
         self.busy = False
         self.cancel_event = threading.Event()
         self.session_path = None
+        # 记录级模板指定（record.id -> 模板名）与银行流水自动分流开关
+        self.record_templates: dict[str, str] = {}
+        self.record_exported_tpl: dict[str, str] = {}
+        self.bank_auto_route = tk.BooleanVar(value=False)
+        self.bank_with_statement = tk.BooleanVar(value=True)
         self.dialogs: dict[str, tk.Toplevel] = {}
         self.filename_pattern = load_settings().get("filename_pattern") or DEFAULT_FILENAME_PATTERN
         self._build()
@@ -641,6 +685,11 @@ class App(tk.Tk):
         self.filter_button = Button(self.tools_row, text="只看待核对", command=self.toggle_pending_filter,
                                     kind="quiet", bg=WINDOW_BG, height=28)
         self.filter_button.pack(side="right", padx=(0, 10))
+        for text, var, cmd in (("导出时附带对账单", self.bank_with_statement, None),
+                               ("按业务类型分流招行模板", self.bank_auto_route, self.refresh_records)):
+            tk.Checkbutton(self.tools_row, text=text, variable=var, command=cmd,
+                           bg=WINDOW_BG, activebackground=WINDOW_BG, fg=TEXT, selectcolor=PANEL_BG,
+                           font=(FONT_FAMILY, 9)).pack(side="right", padx=(0, 8))
         self.pending_only = False
 
         # 全宽明细：不加卡片边框，靠表头分隔线区分
@@ -661,6 +710,9 @@ class App(tk.Tk):
         start_row.pack()
         Button(start_row, text="导入客户 Excel", command=self.import_excel, kind="primary",
                bg=WINDOW_BG).pack(side="left")
+        bank_btn = Button(start_row, text="批量导入流水 Excel ▾",
+                          command=lambda: self.bank_import_menu(bank_btn), kind="secondary", bg=WINDOW_BG)
+        bank_btn.pack(side="left", padx=(8, 0))
         Button(start_row, text="打开已有进度", command=self.open_session, kind="secondary",
                bg=WINDOW_BG).pack(side="left", padx=(8, 0))
         tk.Label(self.empty_state, text="支持 .xlsx / .xlsm 文件，不要求固定格式；列名对不上时会引导手动对应。也可打开上次保存的进度继续。",
@@ -2418,7 +2470,7 @@ class App(tk.Tk):
             self.status.set({
                 "batch": "明细批量导出：先选源文件夹自动扫描校验，全部通过后再导出。",
                 "stamp": "PDF 盖章加图：选择 PDF 来源和险种，右侧预览确认位置后开始盖章加图。",
-                "fill": "回单批量导出：导入客户 Excel 后核对字段，再批量导出。",
+                "fill": "回单批量导出：支持单个/多选/文件夹导入流水 Excel，可按业务类型分流招行模板并附带对账单。",
             }[key])
 
     @staticmethod
@@ -2482,6 +2534,8 @@ class App(tk.Tk):
         MenuPopup.toggle(self.more_button, [
             menu_group("本批数据"),
             menu_item("导入客户 Excel…", self.import_excel),
+            menu_item("批量导入流水（多选文件）…", lambda: self.import_bank_excel_batch("files")),
+            menu_item("按文件夹导入流水…", lambda: self.import_bank_excel_batch("folder")),
             menu_item("清空当前批次…", self.clear_batch, enabled=bool(self.records)),
             menu_item("字段对应…", self.mapping),
             menu_item("本方信息…", self.edit_common),
@@ -2490,6 +2544,8 @@ class App(tk.Tk):
             menu_item("模板设置…", self.template_settings_menu),
             menu_item("导出选中记录", self.export_selected, enabled=bool(self.records)),
             menu_item("导出 PDF（选中）", self.export_pdf_selected, enabled=bool(self.records)),
+            menu_item("指定记录使用的模板…", self.assign_records_template_dialog, enabled=bool(self.records)),
+            menu_item("重置导出状态（全部重新导出）", self.reset_export_flags, enabled=bool(self.records)),
             menu_item("查看 / 修改记录…", self.edit_record, enabled=bool(self.records)),
             menu_sep(),
             menu_group("批量处理"),
@@ -2811,6 +2867,10 @@ class App(tk.Tk):
 
     def reset_batch(self):
         self.records.clear()
+        if getattr(self, "record_templates", None) is not None:
+            self.record_templates.clear()
+        if getattr(self, "record_exported_tpl", None) is not None:
+            self.record_exported_tpl.clear()
         self.imported = keep_page_imports(self.imported)
         self.session_path = None
         self.pending_only = False
@@ -3594,6 +3654,225 @@ class App(tk.Tk):
         Button(dialog, text="用于本批", command=save, kind="primary", bg=DIALOG_BG, height=30).grid(
             row=len(variables), column=1, sticky="e", padx=(0, 16), pady=12)
 
+    def bank_import_menu(self, anchor):
+        MenuPopup.toggle(anchor, [
+            menu_item("多选 Excel 文件批量导入…", lambda: self.import_bank_excel_batch("files")),
+            menu_item("选择整个流水文件夹导入…", lambda: self.import_bank_excel_batch("folder")),
+        ])
+
+    def reset_export_flags(self):
+        if not self.records:
+            return
+        for r in self.records:
+            r.output = r.pdf_output = r.error = r.pdf_error = ""
+        self.record_exported_tpl.clear()
+        self.refresh_records()
+        self.status.set("已重置本批导出标记（磁盘上已生成的文件不受影响），可直接重新导出。")
+
+    def assign_records_template_dialog(self):
+        """给选中记录或整批记录手动指定输出模板（优先于自动分流与当前模板）。"""
+        if not self.templates:
+            show_info("暂无模板", "尚未加载任何模板。", parent=self)
+            return
+        selected = self.selected_records()
+        dialog = tk.Toplevel(self)
+        self.track_dialog("assign_tpl", dialog)
+        apply_window_theme(dialog)
+        dialog.title("指定记录使用的输出模板")
+        dialog.geometry("480x440")
+        dialog.minsize(420, 380)
+        dialog.transient(self)
+        tk.Label(dialog, text=f"当前选中 {len(selected)} 条记录，整批共 {len(self.records)} 条。\n"
+                            "手动指定的记录会优先使用指定模板；未指定且开启自动分流时按业务类型匹配。",
+                 bg=DIALOG_BG, fg=MUTED, font=(FONT_FAMILY, 9), justify="left", anchor="w").pack(
+            fill="x", padx=16, pady=(14, 8))
+        names = [c["name"] for c, _ in self.templates]
+        lb = tk.Listbox(dialog, activestyle="dotbox", exportselection=False, font=(FONT_FAMILY, 10))
+        for n in names:
+            lb.insert("end", n)
+        lb.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        cur_idx = self.current_template()
+        if cur_idx is not None and 0 <= cur_idx < len(names):
+            lb.selection_set(cur_idx)
+            lb.see(cur_idx)
+
+        def chosen_name():
+            sel = lb.curselection()
+            if not sel:
+                show_info("请选择模板", "请先在列表中点击选择一个模板。", parent=dialog)
+                return None
+            return names[sel[0]]
+
+        def apply_selected():
+            name = chosen_name()
+            if not name or not selected:
+                return
+            for r in selected:
+                self.record_templates[r.id] = name
+            self.refresh_records()
+            self.status.set(f"已将 {len(selected)} 条记录指定为「{name}」。")
+            dialog.destroy()
+
+        def apply_all():
+            name = chosen_name()
+            if not name:
+                return
+            for r in self.records:
+                self.record_templates[r.id] = name
+            self.bank_auto_route.set(False)
+            self.refresh_records()
+            self.status.set(f"整批 {len(self.records)} 条记录已统一指定为「{name}」（已关闭自动分流）。")
+            dialog.destroy()
+
+        def clear_manual():
+            if selected:
+                for r in selected:
+                    self.record_templates.pop(r.id, None)
+            else:
+                self.record_templates.clear()
+            self.refresh_records()
+            self.status.set("已清除手动指定的模板，恢复跟随当前模板 / 自动分流。")
+            dialog.destroy()
+
+        bar1 = tk.Frame(dialog, bg=DIALOG_BG)
+        bar1.pack(fill="x", padx=16, pady=(0, 6))
+        Button(bar1, text=f"应用到选中记录（{len(selected)} 条）", command=apply_selected,
+               kind="primary", bg=DIALOG_BG, height=30).pack(side="left", padx=(0, 8))
+        Button(bar1, text="应用到整批全部记录", command=apply_all,
+               kind="secondary", bg=DIALOG_BG, height=30).pack(side="left")
+        bar2 = tk.Frame(dialog, bg=DIALOG_BG)
+        bar2.pack(fill="x", padx=16, pady=(0, 14))
+        Button(bar2, text="清除手动指定（选中项/整批）", command=clear_manual,
+               kind="quiet", bg=DIALOG_BG, height=28).pack(side="left")
+        Button(bar2, text="关闭", command=dialog.destroy,
+               kind="quiet", bg=DIALOG_BG, height=28).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+
+    def import_bank_excel_batch(self, mode="files"):
+        """银行流水批量导入：支持多选 Excel 或整个文件夹，各文件按表头自动识别范围后合并进当前批次。"""
+        if not self.editable():
+            return
+        if mode == "folder":
+            folder = filedialog.askdirectory(parent=self, title="选择包含银行流水 Excel 的文件夹")
+            if not folder:
+                return
+            root = Path(folder).resolve()
+            paths = sorted(p for p in root.rglob("*")
+                           if p.is_file() and p.suffix.lower() in (".xlsx", ".xlsm")
+                           and not p.name.startswith("~$") and not p.name.startswith("."))
+            if not paths:
+                show_info("未找到 Excel", f"文件夹 {root.name} 下没有找到 .xlsx / .xlsm 文件。", parent=self)
+                return
+        else:
+            selected = filedialog.askopenfilenames(
+                parent=self, title="选择一个或多个银行流水 Excel（可多选）",
+                filetypes=[("Excel", "*.xlsx *.xlsm")])
+            paths = sorted(Path(p).resolve() for p in selected)
+            if not paths:
+                return
+
+        dialog = tk.Toplevel(self)
+        dialog.title("批量导入银行流水")
+        dialog.configure(bg=DIALOG_BG)
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        names_preview = "\n".join(f"  · {p.name}" for p in paths[:8])
+        if len(paths) > 8:
+            names_preview += f"\n  …… 其余 {len(paths) - 8} 个"
+        tk.Label(dialog, text=f"共 {len(paths)} 个 Excel 文件，将合并导入当前批次：\n{names_preview}",
+                 bg=DIALOG_BG, fg=TEXT, font=(FONT_FAMILY, 9), justify="left", anchor="w").pack(
+            fill="x", padx=18, pady=(14, 10))
+        opts = tk.Frame(dialog, bg=DIALOG_BG)
+        opts.pack(fill="x", padx=18)
+        tk.Label(opts, text="统一表头行：", bg=DIALOG_BG, fg=TEXT, font=(FONT_FAMILY, 9)).grid(
+            row=0, column=0, sticky="w", pady=4)
+        header_var = tk.StringVar(value="")
+        Entry(opts, textvariable=header_var, width=10, bg=DIALOG_BG).grid(row=0, column=1, sticky="w", padx=(4, 8))
+        tk.Label(opts, text="留空则每个文件自动识别表头行", bg=DIALOG_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).grid(row=0, column=2, sticky="w")
+        tk.Label(opts, text="统一数据首行：", bg=DIALOG_BG, fg=TEXT, font=(FONT_FAMILY, 9)).grid(
+            row=1, column=0, sticky="w", pady=4)
+        start_var = tk.StringVar(value="")
+        Entry(opts, textvariable=start_var, width=10, bg=DIALOG_BG).grid(row=1, column=1, sticky="w", padx=(4, 8))
+        tk.Label(opts, text="留空则按各文件表头自动推算", bg=DIALOG_BG, fg=MUTED,
+                 font=(FONT_FAMILY, 9)).grid(row=1, column=2, sticky="w")
+        route_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(dialog, text="导入后开启「按业务类型分流招行模板」并默认附带导出对账单",
+                       variable=route_var, bg=DIALOG_BG, activebackground=DIALOG_BG,
+                       fg=TEXT, selectcolor=PANEL_BG, font=(FONT_FAMILY, 9)).pack(anchor="w", padx=18, pady=(10, 4))
+
+        chosen = []
+        bar = tk.Frame(dialog, bg=DIALOG_BG)
+        bar.pack(fill="x", padx=18, pady=(8, 14))
+
+        def confirm():
+            try:
+                uh = int(header_var.get()) if header_var.get().strip() else None
+                us = int(start_var.get()) if start_var.get().strip() else None
+                if (uh is not None and uh < 1) or (us is not None and us < 1):
+                    raise ValueError
+            except ValueError:
+                show_warning("行号无效", "表头行和数据首行需为正整数，或留空自动识别。", parent=dialog)
+                return
+            chosen.append((uh, us, route_var.get()))
+            dialog.destroy()
+
+        Button(bar, text="开始导入", command=confirm, kind="primary", bg=DIALOG_BG, height=30).pack(side="right", padx=(8, 0))
+        Button(bar, text="取消", command=dialog.destroy, kind="quiet", bg=DIALOG_BG, height=30).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
+        self.wait_window(dialog)
+        if not chosen:
+            return
+        user_h, user_s, do_route = chosen[0]
+        already_keys = set(self.imported)
+        cur_cfg = self.templates[self.current_template()][0] if self.current_template() is not None else {}
+        template_key = template_import_key(cur_cfg)
+        import_defaults = cur_cfg.get("import_defaults") if isinstance(cur_cfg, dict) else None
+        remembered = remembered_import_range(load_settings(), template_key)
+
+        def work(progress):
+            return read_bank_excel_files(
+                paths, user_header=user_h, user_first=user_s, already_keys=already_keys,
+                import_defaults=import_defaults, remembered=remembered, progress=progress)
+
+        def complete(result):
+            all_recs, keys_to_add, stats, errors, dup_count = result
+            self.records.extend(all_recs)
+            self.imported.update(keys_to_add)
+            if do_route:
+                self.bank_auto_route.set(True)
+                self.bank_with_statement.set(True)
+                # 若当前落在非 PDF 模板（如社保明细），切到第一个 PDF 回单模板作为未匹配行的兜底
+                cur_cfg = self.templates[self.current_template()][0] if self.current_template() is not None else {}
+                if not (is_pdf_template(cur_cfg) and cur_cfg.get("kind") == "receipt"):
+                    pdf_idx = next((i for i, (c, _p) in enumerate(self.templates)
+                                    if is_pdf_template(c) and c.get("kind") == "receipt"), None)
+                    if pdf_idx is not None:
+                        self.template_index = pdf_idx
+                        self.refresh_empty_template_selector()
+            self.refresh_records()
+            summary_lines = [
+                f"成功导入 {len(stats)} 个文件、共 {len(all_recs)} 条流水，合计批次现有 {len(self.records)} 条。",
+                f"跳过重复导入 {dup_count} 个，读取失败 {len(errors)} 个。",
+            ]
+            if stats:
+                summary_lines.append("\n各文件导入情况（前 8 个）：")
+                summary_lines += [f"· {name}：{cnt} 条（{sh}，表头第{h}行，{s}-{e}行）"
+                                  for name, cnt, sh, h, s, e in stats[:8]]
+            if errors:
+                summary_lines.append("\n以下文件读取失败：")
+                summary_lines += [f"· {name}：{err}" for name, err in errors[:5]]
+            summary_lines.append(
+                "\n下一步：\n"
+                "1. 若表格状态显示「待字段对应」，点「更多…→字段对应…」核对来源列并保存一次即可。\n"
+                "2. 已开启按业务类型分流时，点左上角「模板：自动分流 + 可指定 ▾」或展开行可看到每笔实际用哪张模板。\n"
+                "3. 点「批量导出…」即可按各业务模板分别生成回单 PDF；勾选「导出时附带对账单」时会在同一文件夹多产一份对账单 PDF。")
+            self.status.set(f"批量导入完成：新增 {len(all_recs)} 条流水（来自 {len(stats)} 个文件），当前批次共 {len(self.records)} 条。")
+            show_info("流水批量导入结果", "\n".join(summary_lines), parent=self)
+
+        self.run_job(work, complete)
+
     def mapping(self):
         if not self.editable():
             return
@@ -3694,6 +3973,14 @@ class App(tk.Tk):
         candidates = ["", *sources, *("公共:" + key for key in self.common)]
         for field, source in suggest_field_mappings(fields, sources, self.common).items():
             mappings.setdefault(field, source)
+        if is_pdf and not is_pdf_statement(config):
+            positions = config["pdf"].get("positions", {})
+            for field in fields:
+                if not mappings.get(field):
+                    src_default = positions.get(field, {}).get("source") or (
+                        "交易日期" if field == "交易日期" else "")
+                    if src_default:
+                        mappings[field] = src_default
         controls = ttk.Frame(dialog, padding=10)
         controls.pack(fill="x")
         name_var, cell_var, source_var, required_var = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.BooleanVar()
@@ -3862,6 +4149,20 @@ class App(tk.Tk):
         refresh()
 
     def config_for(self, record):
+        # 1) 记录被手动指定了模板时优先（按模板名匹配，兼容内置模板复制目录）
+        manual_name = getattr(self, "record_templates", {}).get(record.id, "")
+        if manual_name:
+            for cfg, path in self.templates:
+                if cfg.get("name") == manual_name:
+                    return cfg, path
+        # 2) 开启「按业务类型分流招行模板」时，仅对有把握的 PDF 回单做自动匹配
+        auto_var = getattr(self, "bank_auto_route", None)
+        if auto_var is not None and auto_var.get():
+            routed_name = bank_route_template_name(record, [t[0] for t in self.templates])
+            if routed_name:
+                for cfg, path in self.templates:
+                    if cfg.get("name") == routed_name:
+                        return cfg, path
         index = self.current_template()
         if index is None:
             return None
@@ -3882,9 +4183,12 @@ class App(tk.Tk):
         if picker_btn is not None:
             try:
                 if index is not None and 0 <= index < len(self.templates):
-                    cfg_name = self.templates[index][0]["name"]
-                    short_name = cfg_name if len(cfg_name) <= 18 else cfg_name[:17] + "…"
-                    picker_btn.set_text(f"模板：{short_name} ▾")
+                    if self.bank_auto_route.get() and self.records:
+                        picker_btn.set_text("模板：自动分流 + 可指定 ▾")
+                    else:
+                        cfg_name = self.templates[index][0]["name"]
+                        short_name = cfg_name if len(cfg_name) <= 18 else cfg_name[:17] + "…"
+                        picker_btn.set_text(f"模板：{short_name} ▾")
             except Exception:
                 pass
         if not self.records:
@@ -3895,7 +4199,10 @@ class App(tk.Tk):
             return
         config = self.templates[index][0]
         if is_pdf_template(config):
-            self.template_hint.set(f"输出模板：{config['name']}（{template_category(config)}）")
+            if self.bank_auto_route.get():
+                self.template_hint.set(f"输出模板：按业务类型自动分流（默认 {config['name']}）")
+            else:
+                self.template_hint.set(f"输出模板：{config['name']}（{template_category(config)}）")
         elif config.get("kind") != "receipt":
             self.template_hint.set(f"输出模板：{config['name']}")
         elif not config.get("mappings_confirmed"):
@@ -3946,7 +4253,11 @@ class App(tk.Tk):
                 except Exception as exc:
                     issues = [str(exc)]
             auto_skipped = detail_total_record(record, config[0] if config else None, self.common)
-            status, _tag = record_status(record, issues, mappings_ready, auto_skipped)
+            out_ov = None
+            if config and is_pdf_template(config[0]) and record.output:
+                if self.record_exported_tpl.get(record.id) not in (None, "", config[0].get("name")):
+                    out_ov = ""  # 上次是用另一张 PDF 模板导出的，切模板后重新视为可导出
+            status, _tag = record_status(record, issues, mappings_ready, auto_skipped, output_override=out_ov)
             if status.startswith("待核对"):
                 counts["待核对"] += 1
             else:
@@ -4012,7 +4323,11 @@ class App(tk.Tk):
             except Exception as exc:
                 issues = [str(exc)]
         auto_skipped = detail_total_record(record, config[0] if config else None, self.common)
-        status, _tag = record_status(record, issues, mappings_ready, auto_skipped)
+        out_ov = None
+        if config and is_pdf_template(config[0]) and record.output:
+            if self.record_exported_tpl.get(record.id) not in (None, "", config[0].get("name")):
+                out_ov = ""
+        status, _tag = record_status(record, issues, mappings_ready, auto_skipped, output_override=out_ov)
         return status, issues, direction, amount, config
 
     @staticmethod
@@ -4439,8 +4754,11 @@ class App(tk.Tk):
                 destination = batch_dir / f"{index:03d}_{record.id[:8]}.pdf"
                 try:
                     if template and is_pdf_template(template[0]):
+                        pattern = self.filename_pattern
+                        if pattern == DEFAULT_FILENAME_PATTERN:
+                            pattern = "{模板名}_{序号:03d}"
                         output = export_record(record, template[0], template[1], batch_dir, common, index,
-                                               pattern=self.filename_pattern)
+                                               pattern=pattern)
                     else:
                         output = convert_excel_to_pdf(record.output, destination)
                     results.append((record.id, str(output), ""))
@@ -4487,7 +4805,16 @@ class App(tk.Tk):
         for index, record in enumerate(source_records, 1):
             template = self.config_for(record)
             manifest_snapshots.append(manifest_record_snapshot(index, record, template, common))
-            if record.skipped or record.output or (retry and not record.error):
+            if record.skipped or (retry and not record.error):
+                skipped += 1
+                continue
+            if template and is_pdf_template(template[0]):
+                # PDF 坐标模板换另一张模板重出（如先出对账单再出回单）时不被旧产出路径拦截
+                last_tpl = self.record_exported_tpl.get(record.id)
+                if record.output and (last_tpl is None or last_tpl == template[0].get("name")):
+                    skipped += 1
+                    continue
+            elif record.output:
                 skipped += 1
                 continue
             if not template:
@@ -4526,6 +4853,22 @@ class App(tk.Tk):
             self.status.set("已取消导出（未确认文件夹命名）。")
             return
         batch_dir.mkdir(parents=True, exist_ok=True)
+        tpl_name_by_id = {r.id: t[0].get("name", "") for _i, r, t in jobs if t}
+        # 同一数据源出回单时附带一份合并对账单（仅 PDF 回单批次且未整批本身就是对账单时）
+        extra_stmt = None
+        pdf_receipt_cfgs = [t[0] for _i, _r, t in jobs if t and is_pdf_template(t[0]) and t[0].get("kind") != "statement"]
+        if pdf_receipt_cfgs and self.bank_with_statement.get() and not pure_stmt_jobs:
+            comp = pdf_receipt_cfgs[0].get("company") or ""
+            stmt_candidates = [(c, p) for c, p in self.templates
+                               if is_pdf_statement(c) and (not comp or c.get("company") == comp)]
+            if not stmt_candidates:
+                stmt_candidates = [(c, p) for c, p in self.templates if is_pdf_statement(c)]
+            if stmt_candidates:
+                stmt_cfg, stmt_bg = stmt_candidates[0]
+                stmt_recs = [deepcopy(r) for r in source_records if not r.skipped]
+                if stmt_recs:
+                    extra_stmt = (deepcopy(stmt_cfg), stmt_bg, stmt_recs)
+
         def work(progress):
             results = []
             result_by_id = {}
@@ -4638,8 +4981,11 @@ class App(tk.Tk):
                     if not template:
                         path = export_extracted(record, batch_dir, index)
                     else:
+                        pattern = self.filename_pattern
+                        if pattern == DEFAULT_FILENAME_PATTERN and is_pdf_template(template[0]):
+                            pattern = "{模板名}_{序号:03d}"
                         path = export_record(record, template[0], template[1], batch_dir, common, index,
-                                             pattern=self.filename_pattern)
+                                             pattern=pattern)
                     if template and is_pdf_template(template[0]):
                         result = (record.id, str(path), "", str(path), "")
                     else:
@@ -4648,6 +4994,36 @@ class App(tk.Tk):
                     result = (record.id, "", str(exc), "")
                 results.append(result)
                 result_by_id[record.id] = result
+            if extra_stmt is not None and not self.cancel_event.is_set():
+                stmt_cfg, stmt_bg, stmt_recs = extra_stmt
+                progress("附带导出对账单 PDF")
+                try:
+                    month = ""
+                    for r in stmt_recs:
+                        for k, f in r.fields.items():
+                            if any(w in k for w in ("日期", "时间")):
+                                raw = str(getattr(f, "text", "") or "")
+                                month = export_naming.extract_month(raw) or export_naming.normalize_yyyymm(raw)
+                                if month:
+                                    break
+                        if month:
+                            break
+                    stem = f"{stmt_cfg.get('name', '账务明细清单')}_{month}" if month else stmt_cfg.get("name", "账务明细清单")
+                    stmt_pdf, summary = export_pdf_statement(stmt_recs, stmt_cfg, stmt_bg, batch_dir, common, stem=stem)
+                    detail_exports.append({
+                        "label": "附带对账单", "template": stmt_cfg.get("name", ""),
+                        "template_path": str(stmt_bg), "xlsx": "", "pdf": str(stmt_pdf),
+                        "status": "成功", "pdf_status": "成功", "pdf_error": "",
+                        "records": len(stmt_recs), "rows": summary.get("rows", len(stmt_recs)),
+                        "amount": "", "totals": {},
+                    })
+                except Exception as exc:
+                    detail_exports.append({
+                        "label": "附带对账单", "template": stmt_cfg.get("name", ""),
+                        "template_path": "", "xlsx": "", "pdf": "", "status": "失败",
+                        "reason": str(exc), "pdf_status": "失败", "pdf_error": str(exc),
+                        "records": len(stmt_recs), "rows": 0, "amount": "", "totals": {},
+                    })
             detail_ids = {record.id for _, record, _ in detail_jobs} | {record.id for _, record, _ in statement_jobs}
             manifest_items = []
             for item in manifest_snapshots:
@@ -4682,6 +5058,8 @@ class App(tk.Tk):
             by_id = {record.id: record for record in self.records}
             for id_, output, error, *pdf in results:
                 by_id[id_].output, by_id[id_].error = output, error
+                if output and id_ in tpl_name_by_id:
+                    self.record_exported_tpl[id_] = tpl_name_by_id[id_]
                 if pdf and pdf[0]:
                     by_id[id_].pdf_output, by_id[id_].pdf_error = pdf[0], ""
                 elif len(pdf) > 1 and pdf[1]:
@@ -4755,6 +5133,8 @@ class App(tk.Tk):
                 except Exception:
                     missing.append(Path(item).name)
             self.pages, self.records = pages, records
+            self.record_templates.clear()
+            self.record_exported_tpl.clear()
             self.common = {**self.common, **data.get("common", {})}
             self.imported = set(data.get("imported", []))
             self.template_paths = [item[0] for item in templates]

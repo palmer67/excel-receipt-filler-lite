@@ -229,3 +229,235 @@ def test_config_for_pdf_template_does_not_auto_swap_direction():
     chosen, _path = App.config_for(fake_self, rec)
     # 用户显式选择的 PDF 模板不被自动换成另一张（与 direction 指定的模板区分）
     assert chosen is cfg_in
+
+
+def _pdf_bank_configs():
+    names = ["招行-汇入汇款", "招行-网银互联汇入", "招行-支付出账", "招行-活期结息",
+             "招行-实时代付收款", "招行-账务明细清单"]
+    out = []
+    for n in names:
+        cfg, bg = _load(n + ".json")
+        out.append((cfg, bg))
+    return out
+
+
+def _rec(fields: dict):
+    from excel_entry.domain import Record, Value
+    return Record(fields={k: Value(text=str(v)) for k, v in fields.items()})
+
+
+def test_bank_route_template_name_rules():
+    from excel_entry.pdf_template import bank_route_template_name
+    cfgs = [c for c, _ in _pdf_bank_configs()]
+    assert bank_route_template_name(_rec({"业务类型": "汇入汇款", "交易金额": "1000.00"}), cfgs) == "招行-汇入汇款"
+    assert bank_route_template_name(_rec({"业务类型": "汇入汇款", "摘要": "网银互联汇入"}), cfgs) == "招行-网银互联汇入"
+    assert bank_route_template_name(_rec({"业务类型": "对公转账出", "交易金额": "-500.00"}), cfgs) == "招行-支付出账"
+    assert bank_route_template_name(_rec({"业务类型": "实时代付", "交易金额": "83700.00"}), cfgs) == "招行-实时代付收款"
+    assert bank_route_template_name(_rec({"业务类型": "结息", "利息": "123.45"}), cfgs) == "招行-活期结息"
+    # 非 PDF 模板列表不参与分流
+    assert bank_route_template_name(_rec({"业务类型": "结息"}), [{"engine": "excel", "kind": "receipt", "name": "普通汇入"}]) == ""
+
+
+def test_config_for_manual_override_and_auto_route():
+    from excel_entry.app import App
+    from types import SimpleNamespace
+    pairs = _pdf_bank_configs()
+    idx_in = next(i for i, (c, _p) in enumerate(pairs) if c["name"] == "招行-汇入汇款")
+    rec_out = _rec({"业务类型": "对公转账出", "交易金额": "-700.00"})
+    fake = SimpleNamespace(
+        templates=pairs,
+        template_index=idx_in,
+        common={"本方户名": "甲公司", "本方账号": "123", "本方开户行": "行"},
+        records=[rec_out],
+        record_templates={},
+        bank_auto_route=SimpleNamespace(get=lambda: True),
+    )
+    fake.current_template = lambda: App.current_template(fake)
+    # 开启自动分流：当前虽选「汇入汇款」，汇出记录自动落到「支付出账」
+    assert App.config_for(fake, rec_out)[0]["name"] == "招行-支付出账"
+    # 手动指定优先于自动分流
+    fake.record_templates[rec_out.id] = "招行-活期结息"
+    assert App.config_for(fake, rec_out)[0]["name"] == "招行-活期结息"
+    # 关闭自动分流后未指定记录回到当前选中模板
+    fake.record_templates.clear()
+    fake.bank_auto_route = SimpleNamespace(get=lambda: False)
+    assert App.config_for(fake, rec_out)[0]["name"] == "招行-汇入汇款"
+
+
+def test_pdf_mapping_override_and_alias_fallback():
+    from excel_entry.pdf_template import validate_pdf_record, _resolve_source
+    cfg, _bg = _load("招行-汇入汇款.json")
+    cfg["mappings"] = dict(cfg["mappings"])
+    # 模拟字段对应弹窗把「收款人」改指到自定义列，把「对方户名」映射保持对手户名兜底
+    cfg["mappings"]["收款人"] = "实际收款名称"
+    rec = _rec({
+        "交易日期": "2026-11-26", "交易金额": "1000",
+        "对手户名": "对手别名公司", "实际收款名称": "自定义收款人",
+        "付款人户名": "付款方公司",
+    })
+    direction, values, issues = validate_pdf_record(rec, cfg, {"本方户名": "本方甲公司", "本方账号": "1"})
+    assert direction == "汇入" and not issues, issues
+    assert values["交易金额小写"] == "CNY1,000.00"
+    # spec 里默认 source=收款人户名，被字段对应 mappings 覆盖后取「实际收款名称」列
+    assert values["收款人"] == "自定义收款人"
+    # _resolve_source 在 values 里同名键为空字符串时仍回退到源列别名查找
+    assert _resolve_source("对方户名", {"对方户名": ""}, {}, rec) == "对手别名公司"
+
+
+def test_read_bank_excel_files_multi_and_dedup(tmp_path):
+    import openpyxl
+    from excel_entry.app import read_bank_excel_files
+    p1 = tmp_path / "流水A.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "明细"
+    ws.append(["招商银行流水明细"])  # 第1行标题，表头在第2行
+    ws.append(["交易日期", "业务类型", "交易金额", "对手户名"])
+    ws.append(["2026-11-01", "汇入汇款", 1200, "甲客户"])
+    ws.append(["2026-11-02", "对公转账出", -800, "乙供应商"])
+    wb.save(p1)
+
+    p2 = tmp_path / "流水B.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.append(["交易日期", "交易类型", "发生额", "对方名称"])  # 表头直接第1行
+    ws2.append(["2026-11-03", "结息", 35.5, ""])
+    wb2.save(p2)
+
+    recs, keys, stats, errors, dup = read_bank_excel_files([p1, p2])
+    assert len(recs) == 3 and not errors and dup == 0
+    assert len(keys) == 2
+    assert sum(s[1] for s in stats) == 3
+    # 再次导入相同范围时按 already_keys 去重
+    recs2, keys2, stats2, errors2, dup2 = read_bank_excel_files([p1, p2], already_keys=keys)
+    assert not recs2 and dup2 == 2 and not errors2
+
+    # 坏文件不影响其他文件导入
+    bad = tmp_path / "坏文件.xlsx"
+    bad.write_bytes(b"not an excel")
+    recs3, _k3, _s3, errors3, _d3 = read_bank_excel_files([p1, bad], already_keys=set())
+    assert len(recs3) == 2 and len(errors3) == 1 and errors3[0][0] == "坏文件.xlsx"
+
+
+def test_record_status_output_override_allows_new_pdf_template():
+    from excel_entry.app import record_status
+    rec = _rec({"交易日期": "2026-11-01"})
+    rec.output = r"C:/out/招行-账务明细清单.pdf"
+    assert record_status(rec, [], True)[0] == "已导出"
+    assert record_status(rec, [], True, output_override="")[0] == "可导出"
+
+
+def _pdf_bank_configs():
+    names = ["招行-汇入汇款", "招行-网银互联汇入", "招行-支付出账", "招行-活期结息",
+             "招行-实时代付收款", "招行-账务明细清单"]
+    out = []
+    for n in names:
+        cfg, bg = _load(n + ".json")
+        out.append((cfg, bg))
+    return out
+
+
+def _rec(fields: dict):
+    from excel_entry.domain import Record, Value
+    return Record(fields={k: Value(text=str(v)) for k, v in fields.items()})
+
+
+def test_bank_route_template_name_rules():
+    from excel_entry.pdf_template import bank_route_template_name
+    cfgs = [c for c, _ in _pdf_bank_configs()]
+    assert bank_route_template_name(_rec({"业务类型": "汇入汇款", "交易金额": "1000.00"}), cfgs) == "招行-汇入汇款"
+    assert bank_route_template_name(_rec({"业务类型": "汇入汇款", "摘要": "网银互联汇入"}), cfgs) == "招行-网银互联汇入"
+    assert bank_route_template_name(_rec({"业务类型": "对公转账出", "交易金额": "-500.00"}), cfgs) == "招行-支付出账"
+    assert bank_route_template_name(_rec({"业务类型": "实时代付", "交易金额": "83700.00"}), cfgs) == "招行-实时代付收款"
+    assert bank_route_template_name(_rec({"业务类型": "结息", "利息": "123.45"}), cfgs) == "招行-活期结息"
+    # 非 PDF 模板列表不参与分流
+    assert bank_route_template_name(_rec({"业务类型": "结息"}), [{"engine": "excel", "kind": "receipt", "name": "普通汇入"}]) == ""
+
+
+def test_config_for_manual_override_and_auto_route():
+    from excel_entry.app import App
+    from types import SimpleNamespace
+    pairs = _pdf_bank_configs()
+    idx_in = next(i for i, (c, _p) in enumerate(pairs) if c["name"] == "招行-汇入汇款")
+    rec_out = _rec({"业务类型": "对公转账出", "交易金额": "-700.00"})
+    fake = SimpleNamespace(
+        templates=pairs,
+        template_index=idx_in,
+        common={"本方户名": "甲公司", "本方账号": "123", "本方开户行": "行"},
+        records=[rec_out],
+        record_templates={},
+        bank_auto_route=SimpleNamespace(get=lambda: True),
+    )
+    fake.current_template = lambda: App.current_template(fake)
+    # 开启自动分流：当前虽选「汇入汇款」，汇出记录自动落到「支付出账」
+    assert App.config_for(fake, rec_out)[0]["name"] == "招行-支付出账"
+    # 手动指定优先于自动分流
+    fake.record_templates[rec_out.id] = "招行-活期结息"
+    assert App.config_for(fake, rec_out)[0]["name"] == "招行-活期结息"
+    # 关闭自动分流后未指定记录回到当前选中模板
+    fake.record_templates.clear()
+    fake.bank_auto_route = SimpleNamespace(get=lambda: False)
+    assert App.config_for(fake, rec_out)[0]["name"] == "招行-汇入汇款"
+
+
+def test_pdf_mapping_override_and_alias_fallback():
+    from excel_entry.pdf_template import validate_pdf_record, _resolve_source
+    cfg, _bg = _load("招行-汇入汇款.json")
+    cfg["mappings"] = dict(cfg["mappings"])
+    # 模拟字段对应弹窗把「收款人」改指到自定义列，把「对方户名」映射保持对手户名兜底
+    cfg["mappings"]["收款人"] = "实际收款名称"
+    rec = _rec({
+        "交易日期": "2026-11-26", "交易金额": "1000",
+        "对手户名": "对手别名公司", "实际收款名称": "自定义收款人",
+        "付款人户名": "付款方公司",
+    })
+    direction, values, issues = validate_pdf_record(rec, cfg, {"本方户名": "本方甲公司", "本方账号": "1"})
+    assert direction == "汇入" and not issues, issues
+    assert values["交易金额小写"] == "CNY1,000.00"
+    # spec 里默认 source=收款人户名，被字段对应 mappings 覆盖后取「实际收款名称」列
+    assert values["收款人"] == "自定义收款人"
+    # _resolve_source 在 values 里同名键为空字符串时仍回退到源列别名查找
+    assert _resolve_source("对方户名", {"对方户名": ""}, {}, rec) == "对手别名公司"
+
+
+def test_read_bank_excel_files_multi_and_dedup(tmp_path):
+    import openpyxl
+    from excel_entry.app import read_bank_excel_files
+    p1 = tmp_path / "流水A.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "明细"
+    ws.append(["招商银行流水明细"])  # 第1行标题，表头在第2行
+    ws.append(["交易日期", "业务类型", "交易金额", "对手户名"])
+    ws.append(["2026-11-01", "汇入汇款", 1200, "甲客户"])
+    ws.append(["2026-11-02", "对公转账出", -800, "乙供应商"])
+    wb.save(p1)
+
+    p2 = tmp_path / "流水B.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.append(["交易日期", "交易类型", "发生额", "对方名称"])  # 表头直接第1行
+    ws2.append(["2026-11-03", "结息", 35.5, ""])
+    wb2.save(p2)
+
+    recs, keys, stats, errors, dup = read_bank_excel_files([p1, p2])
+    assert len(recs) == 3 and not errors and dup == 0
+    assert len(keys) == 2
+    assert sum(s[1] for s in stats) == 3
+    # 再次导入相同范围时按 already_keys 去重
+    recs2, keys2, stats2, errors2, dup2 = read_bank_excel_files([p1, p2], already_keys=keys)
+    assert not recs2 and dup2 == 2 and not errors2
+
+    # 坏文件不影响其他文件导入
+    bad = tmp_path / "坏文件.xlsx"
+    bad.write_bytes(b"not an excel")
+    recs3, _k3, _s3, errors3, _d3 = read_bank_excel_files([p1, bad], already_keys=set())
+    assert len(recs3) == 2 and len(errors3) == 1 and errors3[0][0] == "坏文件.xlsx"
+
+
+def test_record_status_output_override_allows_new_pdf_template():
+    from excel_entry.app import record_status
+    rec = _rec({"交易日期": "2026-11-01"})
+    rec.output = r"C:/out/招行-账务明细清单.pdf"
+    assert record_status(rec, [], True)[0] == "已导出"
+    assert record_status(rec, [], True, output_override="")[0] == "可导出"

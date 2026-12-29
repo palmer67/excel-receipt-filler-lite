@@ -248,6 +248,24 @@ FIELD_ALIASES = {
     "交易金额": ("借方/贷方金额", "交易金额", "发生额", "金额", "借贷金额"),
     "余额": ("余额", "账户余额", "期末余额"),
     "对手户名": ("对手户名", "对方户名", "对方单位", "对方名称", "交易对手"),
+    # 银行流水常见收付/金额列别名（用于 mappings 指定 source 或同名列兜底）
+    "对方户名": ("对方户名", "对手户名", "对方名称", "对方单位", "交易对手", "对手名称"),
+    "对方账号": ("对方账号", "对手账号", "对方帐号", "对手帐号", "对方账户"),
+    "对方开户行": ("对方开户行", "对手开户行", "对方开户银行", "对方开户行名称", "对方银行"),
+    "本方户名": ("本方户名", "本方名称", "本单位户名"),
+    "本方账号": ("本方账号", "本方帐号", "账号", "本方账户"),
+    "本方开户行": ("本方开户行", "本方开户银行", "开户行"),
+    "金额": ("金额", "交易金额", "交易金额小写", "发生额", "借贷金额", "借方/贷方金额"),
+    "交易金额小写": ("交易金额小写", "交易金额", "金额", "发生额", "借方/贷方金额"),
+    "转入金额": ("转入金额", "贷方金额", "贷方发生额", "收入金额"),
+    "转出金额": ("转出金额", "借方金额", "借方发生额", "支出金额"),
+    "付款人户名": ("付款人户名", "付款方户名", "付款人名称", "付款单位", "付款方名称"),
+    "收款人户名": ("收款人户名", "收款方户名", "收款人名称", "收款单位", "收款方名称"),
+    "付款人账号": ("付款人账号", "付款方账号", "付款人帐号"),
+    "收款人账号": ("收款人账号", "收款方账号", "收款人帐号"),
+    "付款人开户行": ("付款人开户行", "付款方开户行", "付款人开户银行"),
+    "收款人开户行": ("收款人开户行", "收款方开户行", "收款人开户银行"),
+    "交易类型": ("交易类型", "业务类型", "业务种类", "交易类别"),
 }
 
 
@@ -273,7 +291,7 @@ def _resolve_source(source: str, values: dict, common: dict, record=None) -> str
         return str(common.get(source[3:], "") or "")
     if source.startswith("固定:"):
         return source[3:]
-    if source in values and values[source] is not None:
+    if source in values and values[source] is not None and str(values[source]).strip() != "":
         return str(values[source]) if not isinstance(values[source], Decimal) else str(values[source])
     if record is not None:
         return _lookup_with_aliases(record, source)
@@ -350,6 +368,89 @@ def receipt_position_value(field: str, spec: dict, values: dict, record, common:
     if str(raw).strip() == "":
         return ""
     return format_pdf_value(raw, transform)
+
+
+def bank_route_template_name(record, template_configs) -> str:
+    """按业务类型 / 摘要 / 方向推荐匹配的 PDF 回单模板名；无匹配返回 ""（保持原模板不变）。
+
+    只会在 engine=pdf 且 kind=receipt 的模板中选择，不会改动 Excel 模板或其他银行模板的路由。
+    模板 JSON 可配 `match_keywords`（关键词列表）自定义识别规则，未配置时走内置招行常见业务类型规则。
+    """
+    pdf_receipts = [c for c in (template_configs or [])
+                    if is_pdf_template(c) and c.get("kind") == "receipt"]
+    if not pdf_receipts:
+        return ""
+
+    def _first(keys):
+        for k in keys:
+            v = _lookup_with_aliases(record, k)
+            if str(v or "").strip():
+                return str(v).strip()
+        return ""
+
+    btype = _first(("业务类型", "交易类型", "业务种类", "交易类别"))
+    summary = _first(("交易摘要", "摘要", "用途", "附言"))
+    extra = _first(("交易渠道", "渠道", "附言", "备注"))
+    combined = f"{btype} {summary} {extra}".strip()
+
+    # 金额方向：优先显式确认方向，其次转入/转出列，最后带符号发生额
+    direction = record.direction if getattr(record, "direction", "") in ("汇入", "汇出") else ""
+    if not direction:
+        inc = _to_decimal_or_none(_lookup_with_aliases(record, "转入金额"))
+        out = _to_decimal_or_none(_lookup_with_aliases(record, "转出金额"))
+        if inc is not None and inc > 0 and (out is None or out == 0):
+            direction = "汇入"
+        elif out is not None and out > 0 and (inc is None or inc == 0):
+            direction = "汇出"
+        else:
+            signed = _to_decimal_or_none(_lookup_with_aliases(record, "交易金额"))
+            if signed is not None and signed != 0:
+                direction = "汇入" if signed > 0 else "汇出"
+
+    def _by_keyword(keywords) -> str:
+        for kw in keywords:
+            for c in pdf_receipts:
+                if kw in (c.get("name") or ""):
+                    return c["name"]
+        return ""
+
+    # 1) 模板自定义 match_keywords 优先
+    custom_ranked = sorted(
+        (c for c in pdf_receipts if c.get("match_keywords")),
+        key=lambda c: max((len(str(k)) for k in c.get("match_keywords", [])), default=0), reverse=True)
+    for c in custom_ranked:
+        for kw in c.get("match_keywords", []):
+            if kw and str(kw) in combined:
+                return c["name"]
+
+    # 2) 内置常见业务类型规则（由具体到宽泛）
+    if any(k in combined for k in ("结息", "利息")):
+        name = _by_keyword(("活期结息", "结息"))
+        if name:
+            return name
+    if any(k in combined for k in ("实时代付", "代付")):
+        name = _by_keyword(("实时代付", "代付"))
+        if name:
+            return name
+    if "网银互联" in combined or "网银互联" in btype or ("互联" in combined and direction == "汇入"):
+        name = _by_keyword(("网银互联",))
+        if name:
+            return name
+    if ("汇入" in combined or "来账" in combined or "收款" in btype or direction == "汇入") and direction != "汇出":
+        name = _by_keyword(("汇入汇款", "汇入"))
+        if name:
+            return name
+    if (any(k in combined for k in ("支付", "转账出", "汇出", "付款", "费用", "手续费", "扣款")) or direction == "汇出") \
+            and direction != "汇入":
+        name = _by_keyword(("支付出账", "支付"))
+        if name:
+            return name
+
+    # 3) 方向兜底到 PDF 回单的 default_direction 匹配模板
+    for c in pdf_receipts:
+        if direction and c.get("default_direction") == direction:
+            return c["name"]
+    return ""
 
 
 def validate_pdf_record(record, config, common):
@@ -454,7 +555,10 @@ def validate_pdf_record(record, config, common):
                 values[f"{side}{suffix}"] = fallback_val
 
     for field, spec in pdf_cfg.get("positions", {}).items():
-        text = receipt_position_value(field, spec, values, record, common, defaults)
+        # 字段对应弹窗中显式配置的 mappings[field] 优先于 positions 里的默认 source
+        msrc = mappings.get(field, "")
+        eff_spec = {**spec, "source": msrc} if msrc else spec
+        text = receipt_position_value(field, eff_spec, values, record, common, defaults)
         values[field] = text
     for field in config.get("required", []):
         if values.get(field) in (None, ""):
